@@ -1467,7 +1467,7 @@ if(NOT LIBRETRO)
 			# The app's main() lives in SDLApplicationDelegate.mm; the test binary
 			# gets its main() from gtest_main and stubs the rest (tests/src/test_stubs.cpp).
 			if(NOT BUILD_TESTING)
-				add_subdirectory(core/deps/Syphon)
+				add_subdirectory(external/Syphon-Framework)
 				# Syphon's prefix header is meant for its own sources. Don't let it propagate:
 				# flycast would get a C++-only PCH that can't be used for .mm files.
 				set_target_properties(Syphon PROPERTIES INTERFACE_PRECOMPILE_HEADERS "")
