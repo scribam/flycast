@@ -1,0 +1,46 @@
+name: webOS
+
+on:
+  push:
+    branches-ignore:
+      - 'l10n_**'
+  pull_request:
+
+jobs:
+  build:
+    name: webOS ${{ matrix.config.name }}
+    runs-on: ubuntu-latest
+
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      WEBOS_TOOLCHAIN_TAG: 2026.08-webos
+
+    strategy:
+      matrix:
+        config:
+          - { name: standalone }
+          - { name: libretro, cmakeArgs: -DLIBRETRO=ON }
+
+    steps:
+      - name: Set up build environment
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install ccache ninja-build
+          curl -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/${WEBOS_TOOLCHAIN_TAG}/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" | tar -xz -C "$HOME"
+          "$HOME/arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-webos-${{ matrix.config.name }}-${{ github.sha }}
+          restore-keys: ccache-webos-${{ matrix.config.name }}-
+
+      - name: CMake
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$HOME/arm-webos-linux-gnueabi_sdk-buildroot/share/buildroot/toolchainfile.cmake -G Ninja ${{ matrix.config.cmakeArgs }}
+          cmake --build build --config Release
