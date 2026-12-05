@@ -7,6 +7,11 @@
 #include "hw/sh4/sh4_sched.h"
 #include "hw/arm7/arm7.h"
 #include "hw/arm7/arm_mem.h"
+#include "cfg/option.h"
+#include <atomic>
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 
 namespace aica
 {
@@ -62,8 +67,21 @@ static void update_arm_interrupts()
 }
 
 //sh4 side
+#ifdef __vita__
+static std::atomic<bool> sh4IntsDirty;
+#endif
+
 static bool UpdateSh4Ints()
 {
+#ifdef __vita__
+	if (sgc::AICA_OnMixThread())
+	{
+		// The ARM7 is running on the mixer thread: the SH4 interrupt state belongs to the emulation thread,
+		// which updates it when it takes the block back.
+		sh4IntsDirty.store(true, std::memory_order_release);
+		return false;
+	}
+#endif
 	u32 p_ints = MCIEB->full & MCIPD->full;
 	if (p_ints)
 	{
@@ -95,10 +113,44 @@ static int pendingSamples;	// samples stepped by timeStep() and not mixed yet
 #endif
 constexpr int AICA_TICK = 4535 * AICA_BATCH;		// 44.1 KHz
 
+#ifdef __vita__
+unsigned diag_us_aica_arm;
+#endif
+#ifdef __vita__
+static int armSliceOnMixThread()
+{
+	unsigned t0 = sceKernelGetProcessTimeLow();
+	arm::run(AICA_BATCH);
+	diag_us_aica_arm += sceKernelGetProcessTimeLow() - t0;
+	int n = pendingSamples;
+	pendingSamples = 0;
+	return n;
+}
+
+static void armSliceJoined()
+{
+	if (sh4IntsDirty.exchange(false))
+		UpdateSh4Ints();
+}
+#endif
+
 static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 {
-	arm::run(AICA_BATCH);
 #ifdef __vita__
+	if (config::AicaArmThread && config::AicaMixThread && !config::DSPEnabled)
+	{
+		// ARM7 and mixer both run on another core while the SH4 goes on. Any access to the AICA from the
+		// SH4 side takes the block back first, so the SH4 sees the same register state as before.
+		sgc::AICA_BlockJoin();
+		if (sgc::AICA_BlockStartAsync(armSliceOnMixThread, armSliceJoined))
+			return AICA_TICK;
+	}
+#endif
+#ifndef __vita__
+	arm::run(AICA_BATCH);
+#endif
+#ifdef __vita__
+	{ extern unsigned diag_us_aica_arm; unsigned t0 = sceKernelGetProcessTimeLow(); arm::run(AICA_BATCH); diag_us_aica_arm += sceKernelGetProcessTimeLow() - t0; }
 	sgc::AICA_SampleBlock(pendingSamples);
 	pendingSamples = 0;
 #endif
@@ -277,6 +329,7 @@ void init()
 
 void reset(bool hard)
 {
+	sgc::AICA_BlockJoin();
 	if (hard)
 	{
 		initMem();
@@ -292,6 +345,7 @@ void reset(bool hard)
 
 void term()
 {
+	sgc::AICA_BlockJoin();
 	arm::term();
 	sgc::term();
 	termMem();
