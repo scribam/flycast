@@ -46,7 +46,6 @@ void SetCurrentTARC(u32 addr)
 static TA_context* rqueue;
 static cResetEvent frame_finished;
 
-unsigned diag_frames_dropped;
 bool QueueRender(TA_context* ctx)
 {
 	verify(ctx != 0);
@@ -70,7 +69,6 @@ bool QueueRender(TA_context* ctx)
 		tactx_Recycle(ctx);
 		if (rend_is_enabled())
 			fskip++;
-		diag_frames_dropped++;
 		return false;
 	}
 	// disable net rollbacks until the render thread has processed the frame

@@ -1591,8 +1591,6 @@ static void mixBlock()
 // slice, an AICA register access, a savestate. So the mixer never runs together with code that reads or
 // writes the channel state, and the result is the same as mixing in place.
 enum { BLOCK_IDLE, BLOCK_MIXING, BLOCK_MIXED };
-unsigned diag_us_aica_mix, diag_us_aica_join, diag_n_aica_join; unsigned diag_us_aica_finish, diag_us_aica_cdda, diag_us_aica_sema;
-static inline unsigned diagAicaUs() { return (unsigned)sceKernelGetProcessTimeLow(); }
 static std::atomic<int> blockState { BLOCK_IDLE };
 static SceUID mixSema = -1;
 static SceUID mixThreadId = -1;
@@ -1619,9 +1617,7 @@ static int mixThreadMain(SceSize, void *)
 			continue;
 		if (blockPre != nullptr)
 			blockCount = std::min(blockPre(), 32);
-		unsigned t0 = diagAicaUs();
 		mixBlock();
-		diag_us_aica_mix += diagAicaUs() - t0;
 		blockState.store(BLOCK_MIXED, std::memory_order_release);
 	}
 	return 0;
@@ -1649,16 +1645,12 @@ void AICA_BlockJoin()
 		return;
 	if (state == BLOCK_MIXING)
 	{
-		unsigned t0 = diagAicaUs();
 		while (state == BLOCK_MIXING)
 			state = blockState.load(std::memory_order_acquire);
-		diag_us_aica_join += diagAicaUs() - t0; diag_n_aica_join++;
 	}
 	blockState.store(BLOCK_IDLE, std::memory_order_relaxed);
-	unsigned tf0 = diagAicaUs();
 	for (int i = 0; i < blockCount; i++)
 		finishSample(blockL[i], blockR[i]);
-	diag_us_aica_finish += diagAicaUs() - tf0;
 	if (blockPost != nullptr)
 		blockPost();
 #endif
@@ -1695,7 +1687,7 @@ bool AICA_BlockStartAsync(int (*pre)(), void (*post)())
 	blockPost = post;
 	blockState.store(BLOCK_MIXING);
 	if (mixSleeping.load())
-	{ unsigned ts0 = diagAicaUs(); sceKernelSignalSema(mixSema, 1); diag_us_aica_sema += diagAicaUs() - ts0; }
+		sceKernelSignalSema(mixSema, 1);
 	return true;
 #else
 	return false;
@@ -1726,9 +1718,7 @@ void AICA_SampleBlock(int count)
 	}
 #endif
 #ifdef __vita__
-	unsigned t0 = diagAicaUs();
 	mixBlock();
-	diag_us_aica_mix += diagAicaUs() - t0;
 #else
 	mixBlock();
 #endif
@@ -1745,7 +1735,7 @@ static void finishSample(SampleType mixl, SampleType mixr)
 	{
 		cdda_index = 0;
 #ifdef __vita__
-		{ unsigned tc0 = diagAicaUs(); libCore_CDDA_Sector(cdda_sector); diag_us_aica_cdda += diagAicaUs() - tc0; }
+		libCore_CDDA_Sector(cdda_sector);
 #else
 		libCore_CDDA_Sector(cdda_sector);
 #endif

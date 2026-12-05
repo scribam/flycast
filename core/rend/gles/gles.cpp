@@ -1607,11 +1607,8 @@ static void upload_vertex_indices()
 	glCheck();
 }
 
-unsigned diag_us_rupload, diag_us_rdraw, diag_us_rlast, diag_us_rpre, diag_us_rclear, diag_us_rosd;
-static inline unsigned diagRendNowUs() { return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool OpenGLRenderer::renderFrame(int width, int height)
 {
-	const unsigned diagRTa = diagRendNowUs();
 	if (!config::EmulateFramebuffer)
 		initVideoRoutingFrameBuffer();
 	
@@ -1731,8 +1728,6 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	}
 	if (outputFB == nullptr)
 		return false;
-	const unsigned diagRTb = diagRendNowUs();
-	diag_us_rpre += diagRTb - diagRTa;
 
 	//Color is cleared by the background plane
 
@@ -1752,8 +1747,6 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		glClear(GL_COLOR_BUFFER_BIT);
 	//move vertex to gpu
 	//Main VBO
-	const unsigned diagRT0 = diagRendNowUs();
-	diag_us_rclear += diagRT0 - diagRTb;
 	gl.vbo.geometry->update(&gl.rendContext->verts[0], gl.rendContext->verts.size() * sizeof(decltype(gl.rendContext->verts[0])));
 
 	upload_vertex_indices();
@@ -1787,12 +1780,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		glcache.Enable(GL_SCISSOR_TEST);
 	}
 
-	const unsigned diagRT1 = diagRendNowUs();
 	drawStrips();
-	const unsigned diagRT2 = diagRendNowUs();
-	diag_us_rupload += diagRT1 - diagRT0;
-	diag_us_rdraw += diagRT2 - diagRT1;
-	struct DiagLast { unsigned t0; ~DiagLast() { diag_us_rlast += diagRendNowUs() - t0; } } diagLast { diagRT2 };
 #ifdef LIBRETRO
 	if (!is_rtt && !config::EmulateFramebuffer)
 		postProcessor.render(glsm_get_current_framebuffer());
@@ -1858,7 +1846,6 @@ bool OpenGLRenderer::Render()
 		return false;
 	}
 
-	const unsigned diagOsd0 = diagRendNowUs();
 	if (!config::EmulateFramebuffer)
 	{
 		frameRendered = true;
@@ -1867,7 +1854,6 @@ bool OpenGLRenderer::Render()
 		renderVideoRouting();
 	}
 	restoreCurrentFramebuffer();
-	diag_us_rosd += diagRendNowUs() - diagOsd0;
 
 	return true;
 }

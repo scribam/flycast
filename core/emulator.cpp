@@ -57,7 +57,6 @@
 #include <utility>
 #ifdef __vita__
 #include <psp2/kernel/threadmgr.h>
-int diag_emu_thread_id = -1;
 #endif
 
 settings_t settings;
@@ -1058,9 +1057,6 @@ void Emulator::start()
 		getSh4Executor()->Start();
 		threadResult = std::async(std::launch::async, [this] {
 				ThreadName _("Flycast-emu");
-#ifdef __vita__
-				{ extern int diag_emu_thread_id; diag_emu_thread_id = sceKernelGetThreadId(); }
-#endif
 #ifdef __vita__
 				if (config::PinThreads) {
 					int rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x20000);

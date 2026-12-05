@@ -114,14 +114,9 @@ static int pendingSamples;	// samples stepped by timeStep() and not mixed yet
 constexpr int AICA_TICK = 4535 * AICA_BATCH;		// 44.1 KHz
 
 #ifdef __vita__
-unsigned diag_us_aica_arm;
-#endif
-#ifdef __vita__
 static int armSliceOnMixThread()
 {
-	unsigned t0 = sceKernelGetProcessTimeLow();
 	arm::run(AICA_BATCH);
-	diag_us_aica_arm += sceKernelGetProcessTimeLow() - t0;
 	int n = pendingSamples;
 	pendingSamples = 0;
 	return n;
@@ -150,7 +145,7 @@ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 	arm::run(AICA_BATCH);
 #endif
 #ifdef __vita__
-	{ extern unsigned diag_us_aica_arm; unsigned t0 = sceKernelGetProcessTimeLow(); arm::run(AICA_BATCH); diag_us_aica_arm += sceKernelGetProcessTimeLow() - t0; }
+	arm::run(AICA_BATCH);
 	sgc::AICA_SampleBlock(pendingSamples);
 	pendingSamples = 0;
 #endif

@@ -458,7 +458,7 @@ void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, boo
 // Create the vertex index, eliminating invalid vertices and merging strips when possible.
 // Use degenerate triangles to link strips.
 //
-static void makeIndexRef(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
+[[maybe_unused]] static void makeIndexRef(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
 {
 	if (first >= (int)polys.size())
 		return;
@@ -561,7 +561,6 @@ static inline bool is_vertex_inf_bits(const Vertex& vtx)
 			| ((z & 0x7fffffff) > 0x7f800000u) | ((s32)z > (s32)0x7dcca14bu);
 }
 
-unsigned diag_index_mismatch;
 
 // makeIndexRef() writing through a raw pointer instead of one push_back per index.
 static void makeIndexFast(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
@@ -663,30 +662,7 @@ static void makeIndexFast(std::vector<PolyParam>& polys, int first, int end, boo
 
 void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
 {
-	if (!config::CheckFastIndex)
-	{
-		makeIndexFast(polys, first, end, merge, ctx);
-		return;
-	}
-	// identity guard: run both and compare everything they write
-	if (first >= (int)polys.size())
-		return;
-	const std::vector<PolyParam> polysBefore(polys.begin() + first, polys.begin() + end);
-	const size_t idxBefore = ctx.idx.size();
-	makeIndexRef(polys, first, end, merge, ctx);
-	const std::vector<u32> idxRef(ctx.idx.begin() + idxBefore, ctx.idx.end());
-	std::vector<std::pair<u32, u32>> polysRef;
-	for (int i = first; i < end; i++)
-		polysRef.emplace_back(polys[i].first, polys[i].count);
-	std::copy(polysBefore.begin(), polysBefore.end(), polys.begin() + first);
-	ctx.idx.resize(idxBefore);
 	makeIndexFast(polys, first, end, merge, ctx);
-	bool same = ctx.idx.size() - idxBefore == idxRef.size()
-			&& memcmp(ctx.idx.data() + idxBefore, idxRef.data(), idxRef.size() * sizeof(u32)) == 0;
-	for (int i = first; same && i < end; i++)
-		same = polys[i].first == polysRef[i - first].first && polys[i].count == polysRef[i - first].second;
-	if (!same)
-		diag_index_mismatch++;
 }
 #else
 void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)

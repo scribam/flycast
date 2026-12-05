@@ -557,7 +557,6 @@ void ReadRTTBuffer()
 	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
 }
 
-unsigned diag_n_texupd, diag_n_texupd_pal, diag_px_texupd;
 BaseTextureCacheData *OpenGLRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 {
 	//lookup texture
@@ -579,7 +578,6 @@ BaseTextureCacheData *OpenGLRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 	if (tf->NeedsUpdate())
 	{
 		parserGlLock.lock();
-		diag_n_texupd++; if (!tf->dirty) diag_n_texupd_pal++; diag_px_texupd += tf->width * tf->height;
 		const GLuint oldTexture = tf->texID;
 		const bool oldTextureWasGpuPreloaded = tf->usingGpuPreloadedTexture;
 		if (!tf->Update())

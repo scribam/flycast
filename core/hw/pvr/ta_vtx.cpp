@@ -37,20 +37,12 @@ static f32 f16(u16 v)
 }
 
 #include <chrono>
-// Vita test mode: scene size and (sampled 1 in 8) time spent looking textures up
-unsigned diag_n_verts = 0, diag_n_polys = 0, diag_n_tex = 0, diag_us_tex = 0;
 static void loadTextureReal(PolyParam *pp, int index);
 static void loadTexture(PolyParam *pp, int index)
 {
 	if (pp->pcw.Texture == 0)
 		return;
-	if ((++diag_n_tex & 7) == 0) {
-		auto t0 = std::chrono::steady_clock::now();
-		loadTextureReal(pp, index);
-		diag_us_tex += 8 * (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-	}
-	else
-		loadTextureReal(pp, index);
+	loadTextureReal(pp, index);
 }
 
 static void loadTextureReal(PolyParam *pp, int index)
@@ -1210,8 +1202,6 @@ private:
 static void getRegionTileClipping(u32& xmin, u32& xmax, u32& ymin, u32& ymax);
 static void getRegionSettings(int passNumber, RenderPass& pass);
 
-unsigned diag_us_trsort, diag_n_tr;
-static inline unsigned diagTaNowUs2() { return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart)
 {
 	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
@@ -1258,9 +1248,6 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 		makeIndex(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, true, ctx);
 	}
 	pass.sorted_tr_count = previousPass.sorted_tr_count;
-	const unsigned diagSortT0 = diagTaNowUs2();
-	struct DiagSort { unsigned t0; ~DiagSort() { diag_us_trsort += diagTaNowUs2() - t0; } } diagSort { diagSortT0 };
-	diag_n_tr += pass.tr_count - previousPass.tr_count;
 	if (pass.autosort && !perPixel)
 	{
 		if (config::PerStripSorting)
@@ -1290,9 +1277,6 @@ void setTileClipping(rend_context& ctx)
 }
 
 #include <chrono>
-// Vita test mode: microseconds in the two halves of the scene preparation
-unsigned diag_us_tacmd = 0, diag_us_pass = 0;
-static inline unsigned diagTaNowUs() { return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 {
@@ -1313,16 +1297,12 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 		Ta_Dma* ta_data = (Ta_Dma *)childCtx->getTADataBegin();
 		Ta_Dma* ta_data_end = (Ta_Dma *)childCtx->getTADataEnd();
 
-		unsigned diagT0 = diagTaNowUs();
 		while (ta_data < ta_data_end)
 			try {
 				ta_data = BaseTAParser::TaCmd(ta_data, ta_data_end);
 			} catch (const TAParserException& e) {
 				break;
 			}
-		diag_us_tacmd += diagTaNowUs() - diagT0;
-		diag_n_verts += vd_rc.verts.size();
-		diag_n_polys += vd_rc.global_param_op.size() + vd_rc.global_param_pt.size() + vd_rc.global_param_tr.size();
 
 		// Disable blending for opaque polys of the first pass
 		if (pass == 0)
@@ -1349,10 +1329,8 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 			render_pass.mvo_count = vd_rc.global_param_mvo.size();
 			render_pass.mvo_tr_count = vd_rc.global_param_mvo_tr.size();
 
-			unsigned diagT1 = diagTaNowUs();
 			if (childCtx->nextContext == nullptr) { extern void rend_scene_parsed(); rend_scene_parsed(); }
 			parseRenderPass(render_pass, previousPass, vd_rc, primRestart);
-			diag_us_pass += diagTaNowUs() - diagT1;
 			previousPass = render_pass;
 		}
 		childCtx = childCtx->nextContext;

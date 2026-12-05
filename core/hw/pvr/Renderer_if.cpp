@@ -36,9 +36,6 @@ static cResetEvent vramRollback;
 static bool render_called = false;
 
 #include <chrono>
-// Vita test mode: microseconds spent per stage, read and reset by the fps log
-unsigned diag_us_process = 0, diag_us_render = 0, diag_us_wait = 0, diag_frames = 0;
-static inline unsigned diagNowUs() { return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static bool pend_rend;
 static bool rendererEnabled = true;
 
@@ -350,10 +347,8 @@ private:
 		{
 			FC_PROFILE_SCOPE_NAMED("Renderer::Process");
 			try {
-				unsigned t0 = diagNowUs();
 				sceneReleasePending = renderToScreen;
 				renderer->Process(taContext);
-				diag_us_process += diagNowUs() - t0; diag_frames++;
 			} catch (...) {
 				sceneReleasePending = false;
 				renderEnd.Set();
@@ -370,9 +365,7 @@ private:
 		{
 			FC_PROFILE_SCOPE_NAMED("Renderer::Render");
 			try {
-				unsigned t0 = diagNowUs();
 				renderer->Render();
-				diag_us_render += diagNowUs() - t0;
 			} catch (...) {
 				if (!renderToScreen)
 					renderEnd.Set();
@@ -418,10 +411,8 @@ private:
 		try {
 			PIPE_CRUMB("R finish");
 			renderer->ProcessFinish(taContext);
-			unsigned t0 = diagNowUs();
 			PIPE_CRUMB("R render");
 			renderer->Render();
-			diag_us_render += diagNowUs() - t0;
 			PIPE_CRUMB("R rendered");
 		} catch (...) {
 			if (!renderToScreen)
@@ -490,16 +481,13 @@ static void helperParse(TA_context *ctx)
 	ctx->rend.framebufferWidth = width;
 	ctx->rend.framebufferHeight = height;
 	const bool renderToScreen = !ctx->rend.isRTT && !config::EmulateFramebuffer;
-	unsigned t0 = diagNowUs();
 	try {
 		renderer->ProcessParse(ctx);
 	} catch (...) {
-		diag_us_process += diagNowUs() - t0; diag_frames++;
 		if (renderToScreen && sceneReleasePending.exchange(false))
 			renderEnd.Set();
 		throw;
 	}
-	diag_us_process += diagNowUs() - t0; diag_frames++;
 	if (renderToScreen && sceneReleasePending.exchange(false))
 		renderEnd.Set();
 }
@@ -783,11 +771,9 @@ void rend_reset()
 	swapIntervalDetector.reset();
 }
 
-unsigned diag_game_frames, diag_game_rtt;
 void rend_start_render()
 {
 	render_called = true;
-	diag_game_frames++;
 	pend_rend = false;
 
 	TA_context *ctx = nullptr;
@@ -822,7 +808,6 @@ void rend_start_render()
 	FillBGP(ctx);
 
 	ctx->rend.isRTT = (FB_W_SOF1 & 0x1000000) != 0;
-	if (ctx->rend.isRTT) diag_game_rtt++;
 	ctx->rend.fb_W_SOF1 = FB_W_SOF1;
 	ctx->rend.fb_W_CTRL.full = FB_W_CTRL.full;
 
@@ -896,9 +881,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_RENDER_DONE_vd);
 	}
 	if (pend_rend && config::ThreadedRendering && !config::NoRenderWait) {
-		unsigned t0 = diagNowUs();
 		renderEnd.Wait();
-		diag_us_wait += diagNowUs() - t0;
 	}
 
 	return 0;

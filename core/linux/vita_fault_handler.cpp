@@ -30,8 +30,6 @@ void context_from_segfault(host_context_t *hostctx, void *segfault_ctx)
 	hostctx->pc = abortContext->pc;
 }
 
-// Vita test mode: memory faults per kind, read and reset by the fps log
-unsigned diag_fault_code = 0, diag_fault_vram = 0, diag_fault_fpcb = 0, diag_fault_rewrite = 0;
 
 void abortHandler(KuKernelAbortContext *abortContext)
 {
@@ -40,17 +38,14 @@ void abortHandler(KuKernelAbortContext *abortContext)
 		return;
 	// code protection in RAM
 	if (bm_RamWriteAccess((u8*)abortContext->FAR)) {
-		diag_fault_code++;
 		return;
 	}
 	// texture protection in VRAM
 	if (VramLockedWrite((u8*)abortContext->FAR)) {
-		diag_fault_vram++;
 		return;
 	}
 	// FPCB jump table protection
 	if (addrspace::bm_lockedWrite((u8*)abortContext->FAR)) {
-		diag_fault_fpcb++;
 		return;
 	}
 
@@ -61,7 +56,6 @@ void abortHandler(KuKernelAbortContext *abortContext)
 	if (sh4Dynarec->rewrite(ctx, (void *)abortContext->FAR))
 	{
 		context_to_segfault(&ctx, abortContext);
-		diag_fault_rewrite++;
 		return;
 	}
 #endif

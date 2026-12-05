@@ -22,7 +22,6 @@
 #endif
 #include <array>
 #include <map>
-#include <set>
 
 #ifdef _M_ARM
 #pragma push_macro("MemoryBarrier")
@@ -54,78 +53,6 @@ using namespace vixl::aarch32;
 #include "emulator.h"
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
-#endif
-#ifdef __vita__
-#include <deque>
-#include <algorithm>
-// Diagnostic profile of the translated code (Dynarec.Profile): one record per compiled block, counting executions.
-struct ProfRec { u32 count; u32 addr; u32 hostOps; u16 guestOps; u16 nops; u8 hist[shop_max]; const u32 *code; std::string text; };
-static std::deque<ProfRec> profRecs;
-void dynarecProfileDump()
-{
-	if (profRecs.empty())
-		return;
-	u64 perOp[shop_max] {};
-	u64 host = 0, guest = 0, execs = 0, shil = 0;
-	std::vector<const ProfRec *> top;
-	for (const ProfRec& r : profRecs) {
-		if (r.count == 0)
-			continue;
-		execs += r.count; host += (u64)r.count * r.hostOps; guest += (u64)r.count * r.guestOps; shil += (u64)r.count * r.nops;
-		for (int i = 0; i < shop_max; i++)
-			perOp[i] += (u64)r.count * r.hist[i];
-		top.push_back(&r);
-	}
-	NOTICE_LOG(DYNAREC, "PROF blocks %d live %d execs %u k guest %u k shil %u k host %u k", (int)profRecs.size(), (int)top.size(),
-			(u32)(execs / 1000), (u32)(guest / 1000), (u32)(shil / 1000), (u32)(host / 1000));
-	int order[shop_max];
-	for (int i = 0; i < shop_max; i++) order[i] = i;
-	std::sort(order, order + shop_max, [&](int a, int b) { return perOp[a] > perOp[b]; });
-	for (int i = 0; i < 24 && perOp[order[i]] != 0; i++)
-		NOTICE_LOG(DYNAREC, "PROF op %s %u k", shil_opcode_name(order[i]), (u32)(perOp[order[i]] / 1000));
-	std::sort(top.begin(), top.end(), [](const ProfRec *a, const ProfRec *b) { return (u64)a->count * a->hostOps > (u64)b->count * b->hostOps; });
-	for (size_t i = 0; i < 30 && i < top.size(); i++)
-	{
-		NOTICE_LOG(DYNAREC, "PROF blk %08x execs %u guest %d shil %d host %d", top[i]->addr, top[i]->count, top[i]->guestOps, top[i]->nops, top[i]->hostOps);
-		static int dumps;
-		if (dumps < 90 && top[i]->code != nullptr && !top[i]->text.empty())
-		{
-			dumps++;
-			NOTICE_LOG(DYNAREC, "PROF shil %08x %s", top[i]->addr, top[i]->text.c_str());
-			std::string hex;
-			char w[12];
-			for (u32 k = 0; k < top[i]->hostOps && k < 400; k++) {
-				snprintf(w, sizeof(w), "%08x ", top[i]->code[k]);
-				hex += w;
-				if (k % 24 == 23 || k == top[i]->hostOps - 1) {
-					NOTICE_LOG(DYNAREC, "PROF hex %08x %s", top[i]->addr, hex.c_str());
-					hex.clear();
-				}
-			}
-			const_cast<ProfRec *>(top[i])->text.clear();
-		}
-	}
-	static int guestDumps;
-	if (++guestDumps == 2)
-	{
-		std::set<u32> done;
-		for (size_t i = 0; i < top.size() && i < 12; i++)
-		{
-			u32 base = (top[i]->addr & ~0xffu) - 0x100;
-			for (u32 a = base; a < base + 0x400; a += 32)
-			{
-				if (!done.insert(a).second) continue;
-				const u16 *p = (const u16 *)GetMemPtr(a, 32);
-				if (p == nullptr) break;
-				char line[120]; int n = 0;
-				for (int k = 0; k < 16; k++) n += snprintf(line + n, sizeof(line) - n, "%04x ", p[k]);
-				NOTICE_LOG(DYNAREC, "PROF guest %08x %s", a, line);
-			}
-		}
-	}
-	for (ProfRec& r : profRecs)
-		r.count = 0;
-}
 #endif
 
 //#define CANONICALTEST
@@ -2339,7 +2266,6 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 // arithmetic costs a fraction. The routine is recognised by its code (position independent), never by
 // the game, and every register and memory write is left as the original leaves it.
 #include <arm_neon.h>
-void vitaFpuBench();
 namespace vitahle
 {
 // On this CPU the scalar multiply-accumulate (vmla) takes 10 cycles and does not overlap with anything, and
@@ -2350,9 +2276,6 @@ static inline float dot4(float32x4_t a, float32x4_t b)
 	float32x2_t h = vadd_f32(vget_low_f32(m), vget_high_f32(m));
 	return vget_lane_f32(vpadd_f32(h, h), 0);
 }
-static unsigned stripCalls, stripVerts, stripUs, sqUs, sqN, slowRd, slowWr;
-static const bool sqSample = false, dryRun = false;
-static unsigned dryColdUs, dryWarmUs, dryVerts;
 static inline u32 rd32(u32 a)
 {
 	if (likely((a & 0x1C000000) == 0x0C000000)) {
@@ -2360,7 +2283,6 @@ static inline u32 rd32(u32 a)
 		memcpy(&v, &mem_b[a & RAM_MASK], 4);
 		return v;
 	}
-	slowRd++;
 	return ReadMem32(a);
 }
 static inline float rdf(u32 a) { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; }
@@ -2375,14 +2297,11 @@ static inline u32 bits(float f) { u32 v; memcpy(&v, &f, 4); return v; }
 static inline float fromBits(u32 v) { float f; memcpy(&f, &v, 4); return f; }
 static inline void wr32(Sh4Context *ctx, u32 a, u32 v)
 {
-	if (unlikely(dryRun))
-		return;
 	if (likely((a >> 26) == 0x38))
 		memcpy((u8 *)ctx->sq_buffer + (a & 0x3c), &v, 4);
 	else if ((a & 0x1C000000) == 0x0C000000)
 		memcpy(&mem_b[a & RAM_MASK], &v, 4);
 	else {
-		slowWr++;
 		WriteMem32(a, v);
 	}
 }
@@ -2393,26 +2312,9 @@ static inline void wrPair(Sh4Context *ctx, u32 a, float lo, float hi)
 }
 static inline void pref(Sh4Context *ctx, u32 a)
 {
-	if (unlikely(dryRun))
-		return;
 	if ((a >> 26) == 0x38)
 	{
-		if (unlikely(sqSample))
-		{
-			unsigned t = sceKernelGetProcessTimeLow();
-			ctx->doSqWrite(a, ctx);
-			sqUs += sceKernelGetProcessTimeLow() - t;
-			if (++sqN == 20000)
-			{
-				unsigned t0 = sceKernelGetProcessTimeLow(), x = 0;
-				for (int i = 0; i < 1000; i++) x += sceKernelGetProcessTimeLow();
-				unsigned t1 = sceKernelGetProcessTimeLow();
-				NOTICE_LOG(DYNAREC, "HLESQ %u writes %u us (timer %u ns each, %u) slow rd %u wr %u", sqN, sqUs, t1 - t0, x & 1, slowRd, slowWr); slowRd = slowWr = 0;
-				sqN = sqUs = 0;
-			}
-		}
-		else
-			ctx->doSqWrite(a, ctx);
+		ctx->doSqWrite(a, ctx);
 	}
 	else if ((a & 0x1C000000) == 0x0C000000)
 		__builtin_prefetch(&mem_b[a & RAM_MASK]);
@@ -2545,13 +2447,10 @@ __attribute__((noinline)) static int stripBody(Sh4Context *ctx)
 		r6 -= 32;
 		if (likely((r6 >> 26) == 0x38 && (r6 & 31) == 0))
 		{
-			if (!dryRun)
-			{
-				float *q = (float *)((u8 *)ctx->sq_buffer + (r6 & 0x20));
-				vst1q_f32(q, outA);
-				vst1q_f32(q + 4, outB);
-				memcpy(q, &r7, 4);
-			}
+			float *q = (float *)((u8 *)ctx->sq_buffer + (r6 & 0x20));
+			vst1q_f32(q, outA);
+			vst1q_f32(q + 4, outB);
+			memcpy(q, &r7, 4);
 		}
 		else
 		{
@@ -2571,9 +2470,6 @@ __attribute__((noinline)) static int stripBody(Sh4Context *ctx)
 	f11 = f11s;
 	pref(0, r6);
 	r6 += 32;
-	if (dryRun)
-		return verts;
-
 	ctx->r[0] = r0; ctx->r[1] = r1; ctx->r[2] = r2; ctx->r[3] = r3; ctx->r[4] = r4; ctx->r[5] = r5;
 	ctx->r[6] = r6; ctx->r[7] = r7; ctx->r[14] = r14;
 	ctx->fr[0] = f0; ctx->fr[1] = f1; ctx->fr[2] = f2; ctx->fr[3] = f3; ctx->fr[4] = f4; ctx->fr[5] = f5;
@@ -2587,29 +2483,7 @@ __attribute__((noinline)) static int stripBody(Sh4Context *ctx)
 
 static void DYNACALL ninjaStripLit(Sh4Context *ctx)
 {
-#if 0	// measuring harness: the routine run on the same data with the writes off
-	if ((stripCalls & 15) == 0)
-	{
-		dryRun = true;
-		unsigned t0 = sceKernelGetProcessTimeLow();
-		int v = stripBody(ctx);
-		unsigned t1 = sceKernelGetProcessTimeLow();
-		stripBody(ctx); stripBody(ctx); stripBody(ctx); stripBody(ctx);
-		unsigned t2 = sceKernelGetProcessTimeLow();
-		dryRun = false;
-		dryColdUs += t1 - t0; dryWarmUs += t2 - t1; dryVerts += v;
-		if (dryVerts > 100000)
-		{
-			NOTICE_LOG(DYNAREC, "HLEDRY verts %u cold %u us warm(x4) %u us", dryVerts, dryColdUs, dryWarmUs);
-			dryVerts = dryColdUs = dryWarmUs = 0;
-		}
-	}
-#endif
-	const unsigned diagT0 = sceKernelGetProcessTimeLow();
-	int verts = stripBody(ctx);
-	stripCalls++;
-	stripVerts += verts;
-	stripUs += sceKernelGetProcessTimeLow() - diagT0;
+	stripBody(ctx);
 }
 
 // The second variant of the same routine (8c101a52 in the game it was found in): no specular term, two
@@ -2854,11 +2728,7 @@ __attribute__((noinline)) static int stripBodyDiffuse(Sh4Context *ctx)
 
 static void DYNACALL ninjaStripDiffuse(Sh4Context *ctx)
 {
-	const unsigned diagT0 = sceKernelGetProcessTimeLow();
-	int verts = stripBodyDiffuse(ctx);
-	stripCalls++;
-	stripVerts += verts;
-	stripUs += sceKernelGetProcessTimeLow() - diagT0;
+	stripBodyDiffuse(ctx);
 }
 
 static bool ninjaStripDiffuseAt(u32 vaddr)
@@ -2873,7 +2743,6 @@ static bool ninjaStripDiffuseAt(u32 vaddr)
 
 // Two small routines of the same graphics library, called once a vertex by the path that clips strips:
 // transform and light one vertex, and write it to the store queue.
-static unsigned leafCalls;
 static void DYNACALL ninjaVertexXform(Sh4Context *ctx)
 {
 	u32 r4 = ctx->r[4];
@@ -2946,7 +2815,6 @@ static void DYNACALL ninjaVertexXform(Sh4Context *ctx)
 	ctx->r[4] = r4;
 	ctx->sr.T = ctx->r[12] > wb;
 	ctx->cycle_counter -= ins * 200 / std::max(1, (int)config::Sh4Clock);
-	leafCalls++;
 }
 
 static bool ninjaVertexXformAt(u32 vaddr)
@@ -3142,8 +3010,6 @@ __attribute__((noinline)) static void DYNACALL ninjaTriLit(Sh4Context *ctx)
 	ctx->fpul = fpul;
 	ctx->sr.T = 1;
 	ctx->cycle_counter -= (int)(verts * 40 * 200 / std::max(1, (int)config::Sh4Clock));
-	stripCalls++;
-	stripVerts += verts;
 }
 
 static bool ninjaTriLitAt(u32 vaddr)
@@ -3168,67 +3034,6 @@ static bool ninjaStripLitAt(u32 vaddr)
 }
 }
 
-static inline u32 getFpscr() { u32 v; __asm__ volatile("vmrs %0, fpscr" : "=r"(v)); return v; }
-static inline void setFpscr(u32 v) { __asm__ volatile("vmsr fpscr, %0" : : "r"(v)); }
-__attribute__((noinline)) static float benchChain(int n, float a, float b) { float x = 1.f; for (int i = 0; i < n; i++) x = x * a + b; return x; }
-__attribute__((noinline)) static float benchFour(int n, float a, float b) { float x = 1.f, y = 2.f, z = 3.f, w = 4.f; for (int i = 0; i < n; i++) { x = x * a + b; y = y * a + b; z = z * a + b; w = w * a + b; } return x + y + z + w; }
-__attribute__((noinline)) static float benchDiv(int n, float a) { float x = 1.f; for (int i = 0; i < n; i++) x = a / (x + 1.f); return x; }
-__attribute__((noinline)) static float benchNeon(int n, float a, float b) { float32x4_t x = vdupq_n_f32(1.f), va = vdupq_n_f32(a), vb = vdupq_n_f32(b); for (int i = 0; i < n; i++) x = vaddq_f32(vmulq_f32(x, va), vb); return vgetq_lane_f32(x, 0); }
-__attribute__((noinline)) static u32 benchInt(int n, u32 a, u32 b) { u32 x = 1; for (int i = 0; i < n; i++) x = x * a + b; return x; }
-__attribute__((noinline)) static float benchXfer(int n, float a) { float x = a; for (int i = 0; i < n; i++) { u32 v; __asm__ volatile("vmov %0, %1" : "=r"(v) : "t"(x)); v ^= 1; __asm__ volatile("vmov %0, %1" : "=t"(x) : "r"(v)); } return x; }
-__attribute__((noinline)) static float benchCmp(int n, float a) { float x = a; int c = 0; volatile float lim = 0.5f; for (int i = 0; i < n; i++) { if (x > lim) c++; x += 1e-7f; } return (float)c; }
-__attribute__((noinline)) static float benchNeon4(int n, float a, float b) { float32x4_t x = vdupq_n_f32(1.f), y = vdupq_n_f32(2.f), z = vdupq_n_f32(3.f), w = vdupq_n_f32(4.f), va = vdupq_n_f32(a), vb = vdupq_n_f32(b); for (int i = 0; i < n; i++) { x = vaddq_f32(vmulq_f32(x, va), vb); y = vaddq_f32(vmulq_f32(y, va), vb); z = vaddq_f32(vmulq_f32(z, va), vb); w = vaddq_f32(vmulq_f32(w, va), vb); } return vgetq_lane_f32(vaddq_f32(vaddq_f32(x, y), vaddq_f32(z, w)), 0); }
-__attribute__((noinline)) static float benchNeonD(int n, float a, float b) { float32x2_t x = vdup_n_f32(1.f), va = vdup_n_f32(a), vb = vdup_n_f32(b); for (int i = 0; i < n; i++) x = vadd_f32(vmul_f32(x, va), vb); return vget_lane_f32(x, 0); }
-__attribute__((noinline)) static float benchNeonD4(int n, float a, float b) { float32x2_t x = vdup_n_f32(1.f), y = vdup_n_f32(2.f), z = vdup_n_f32(3.f), w = vdup_n_f32(4.f), va = vdup_n_f32(a), vb = vdup_n_f32(b); for (int i = 0; i < n; i++) { x = vadd_f32(vmul_f32(x, va), vb); y = vadd_f32(vmul_f32(y, va), vb); z = vadd_f32(vmul_f32(z, va), vb); w = vadd_f32(vmul_f32(w, va), vb); } return vget_lane_f32(vadd_f32(vadd_f32(x, y), vadd_f32(z, w)), 0); }
-__attribute__((noinline)) static float benchMul4(int n, float b) { float x = 1.f, y = 2.f, z = 3.f, w = 4.f; for (int i = 0; i < n; i++) { x *= b; y *= b; z *= b; w *= b; } return x + y + z + w; }
-__attribute__((noinline)) static float benchAdd4(int n, float b) { float x = 1.f, y = 2.f, z = 3.f, w = 4.f; for (int i = 0; i < n; i++) { x += b; y += b; z += b; w += b; } return x + y + z + w; }
-__attribute__((noinline)) static float benchLoadStore(int n, float b) { volatile float m[4] = { 1.f, 2.f, 3.f, 4.f }; for (int i = 0; i < n; i++) { m[0] = m[1]; m[1] = m[2]; m[2] = m[3]; m[3] = b; } return m[0]; }
-void vitaFpuBench()
-{
-	static bool done;
-	if (done) return;
-	done = true;
-	const int N = 2000000;
-	const u32 saved = getFpscr();
-	NOTICE_LOG(DYNAREC, "FPUBENCH fpscr on this thread %08x", saved);
-	volatile float a = 0.999f, b = 0.001f;
-	const u32 modes[4] = { saved, 0, 0x03000000, 0x00c00000 };
-	const char *names[4] = { "as found", "ieee nearest", "runfast (FZ+DN)", "round to zero" };
-	for (int m = 0; m < 4; m++)
-	{
-		setFpscr(modes[m]);
-		unsigned t0 = sceKernelGetProcessTimeLow(); volatile float r1 = benchChain(N, a, b);
-		unsigned t1 = sceKernelGetProcessTimeLow(); volatile float r2 = benchFour(N, a, b);
-		unsigned t2 = sceKernelGetProcessTimeLow(); volatile float r3 = benchDiv(N, a);
-		unsigned t3 = sceKernelGetProcessTimeLow(); volatile float r4 = benchNeon(N, a, b);
-		unsigned t4 = sceKernelGetProcessTimeLow(); volatile float r5 = benchXfer(N, a);
-		unsigned t5 = sceKernelGetProcessTimeLow(); volatile float r6 = benchCmp(N, a);
-		unsigned t6 = sceKernelGetProcessTimeLow();
-		setFpscr(saved);
-		(void)r1; (void)r2; (void)r3; (void)r4; (void)r5; (void)r6;
-		NOTICE_LOG(DYNAREC, "FPUBENCH %s: ns per step: mul+add chain %.1f, 4x mul+add %.1f, add+div chain %.1f, neon q mul+add %.1f, vfp<->core roundtrip %.1f, add+cmp+branch %.1f",
-				names[m], (t1 - t0) * 1000.f / N, (t2 - t1) * 1000.f / N, (t3 - t2) * 1000.f / N, (t4 - t3) * 1000.f / N, (t5 - t4) * 1000.f / N, (t6 - t5) * 1000.f / N);
-	}
-	{
-		unsigned t0 = sceKernelGetProcessTimeLow(); volatile float r1 = benchNeon4(N, a, b);
-		unsigned t1 = sceKernelGetProcessTimeLow(); volatile float r2 = benchNeonD(N, a, b);
-		unsigned t2 = sceKernelGetProcessTimeLow(); volatile float r3 = benchNeonD4(N, a, b);
-		unsigned t3 = sceKernelGetProcessTimeLow(); volatile float r4 = benchAdd4(N, b);
-		unsigned t4 = sceKernelGetProcessTimeLow(); volatile float r5 = benchLoadStore(N, b);
-		unsigned t5 = sceKernelGetProcessTimeLow(); volatile float r6 = benchMul4(N, a);
-		unsigned t6 = sceKernelGetProcessTimeLow();
-		NOTICE_LOG(DYNAREC, "FPUBENCH3 4x vfp mul %.1f ns", (t6 - t5) * 1000.f / N);
-		(void)r1; (void)r2; (void)r3; (void)r4; (void)r5; (void)r6;
-		NOTICE_LOG(DYNAREC, "FPUBENCH2 ns per step: 4x neon q mul+add %.1f, neon d mul+add chain %.1f, 4x neon d mul+add %.1f, 4x vfp add %.1f, 4 float load+store %.1f",
-				(t1 - t0) * 1000.f / N, (t2 - t1) * 1000.f / N, (t3 - t2) * 1000.f / N, (t4 - t3) * 1000.f / N, (t5 - t4) * 1000.f / N);
-	}
-	volatile u32 ia = 3, ib = 7;
-	unsigned t0 = sceKernelGetProcessTimeLow(); volatile u32 ri = benchInt(N, ia, ib); unsigned t1 = sceKernelGetProcessTimeLow(); (void)ri;
-	NOTICE_LOG(DYNAREC, "FPUBENCH integer mul+add chain %.1f ns per step (1 cycle = 2.0 ns at 500 MHz)", (t1 - t0) * 1000.f / N);
-}
-unsigned vitaHleStripCalls() { unsigned v = vitahle::stripCalls; vitahle::stripCalls = 0; return v; }
-unsigned vitaHleStripUs() { unsigned v = vitahle::stripUs; vitahle::stripUs = 0; return v; }
-unsigned vitaHleStripVerts() { unsigned v = vitahle::stripVerts; vitahle::stripVerts = 0; return v; }
 #endif
 
 void Arm32Assembler::compile(RuntimeBlockInfo* block, bool force_checks, bool optimise)
@@ -3376,27 +3181,6 @@ void Arm32Assembler::compile(RuntimeBlockInfo* block, bool force_checks, bool op
 		Sub(r1, r1, cycles);
 	}
 	Str(r1, MemOperand(r8, ctxOffset(cycle_counter)));
-#ifdef __vita__
-	ProfRec *profRec = nullptr;
-	if (config::DynarecProfile && profRecs.size() < 60000)
-	{
-		profRecs.emplace_back();
-		profRec = &profRecs.back();
-		profRec->addr = block->addr;
-		profRec->code = (const u32 *)blk_start;
-		for (shil_opcode& o : block->oplist)
-			profRec->text += o.dissasm() + " | ";
-		profRec->guestOps = block->guest_cycles;
-		profRec->nops = block->oplist.size();
-		for (const shil_opcode& o : block->oplist)
-			if (profRec->hist[o.op] < 255)
-				profRec->hist[o.op]++;
-		Mov(r0, (u32)&profRec->count);
-		Ldr(r1, MemOperand(r0));
-		Add(r1, r1, 1);
-		Str(r1, MemOperand(r0));
-	}
-#endif
 
 	//compile the block's opcodes
 	shil_opcode* op;
@@ -3453,10 +3237,6 @@ void Arm32Assembler::compile(RuntimeBlockInfo* block, bool force_checks, bool op
 	u8* pEnd = GetCursorAddress<u8 *>();
 	//blk_start might not be the same, due to profiling counters ..
 	block->host_opcodes = (pEnd - blk_start) / 4;
-#ifdef __vita__
-	if (profRec != nullptr)
-		profRec->hostOps = block->host_opcodes;
-#endif
 
 	//host code size needs to cover the entire range of the block
 	block->host_code_size = pEnd - (u8*)block->code;

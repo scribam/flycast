@@ -444,9 +444,6 @@ void BaseTextureCacheData::ComputeHash()
 	}
 }
 
-#ifdef __vita__
-unsigned diag_n_texskip;
-#endif
 
 bool BaseTextureCacheData::Update()
 {
@@ -539,7 +536,6 @@ bool BaseTextureCacheData::Update()
 			gpuPalette = prevGpuPalette;
 			protectVRam();
 			size = originalSize;
-			diag_n_texskip++;
 			return true;
 		}
 	}

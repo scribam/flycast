@@ -321,8 +321,6 @@ void OpenGLRenderer::setGPState(const PolyParam *gp, u32 cflip)
 		setN2Uniforms(gp, CurrentShader, *gl.rendContext);
 }
 
-unsigned diag_n_draws;
-unsigned diag_n_sq_ta;
 template <u32 Type, bool SortingEnabled>
 void OpenGLRenderer::drawList(const std::vector<PolyParam>& gply, int first, int count)
 {
@@ -343,7 +341,6 @@ void OpenGLRenderer::drawList(const std::vector<PolyParam>& gply, int first, int
 			// depthFunc = never
 			continue;
 		setGPState<Type,SortingEnabled>(params);
-		diag_n_draws++;
 		glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
 				(GLvoid*)(gl.get_index_size() * params->first)); glCheck();
 	}
