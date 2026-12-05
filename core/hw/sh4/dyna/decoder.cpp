@@ -951,6 +951,46 @@ void dec_updateBlockCycles(RuntimeBlockInfo *block, u16 op)
 	block->guest_cycles += cycleCounter.countCycles(op);
 }
 
+#ifdef __vita__
+// The Sega (Katana) library's two wait loops, wherever a game has them. The code patterns are the ones
+// documented by the Deadcast and Flycastrophe forks (core/deadcast/waitloops.cpp there).
+//  - callback wait (Jet Set Radio, Crazy Taxi, Sonic Adventure 2...): calls an idle callback, compares
+//    counters, tests a flag; blocks at v, v+8 and v+0x20
+//  - vblank wait (Dead or Alive 2...): jsr @R13 ; mov #7,R4 then a timeout counter; blocks at h, h+4, h+20
+static bool vitaKatanaWaitAt(u32 v)
+{
+	if ((v & 0x1C000000) != 0x0C000000 || (v & 1) != 0)
+		return false;
+	static const u16 cb[18][2] = {
+		{ 0xd300, 0xff00 }, { 0x6232, 0xffff }, { 0x420b, 0xffff }, { 0x5431, 0xffff },
+		{ 0xd100, 0xff00 }, { 0x6312, 0xffff }, { 0xd000, 0xff00 }, { 0x6202, 0xffff },
+		{ 0xd100, 0xff00 }, { 0x323c, 0xffff }, { 0x7201, 0xffff }, { 0x6312, 0xffff }, { 0x3326, 0xffff }, { 0x8b01, 0xffff },
+		{ 0, 0 }, { 0, 0 },
+		{ 0xd300, 0xff00 }, { 0x6232, 0xffff },
+	};
+	bool ok = true;
+	for (int i = 0; i < 18 && ok; i++)
+		ok = (IReadMem16(v + i * 2) & cb[i][1]) == cb[i][0];
+	return ok && IReadMem16(v + 0x24) == 0x2228 && IReadMem16(v + 0x26) == 0x8beb;
+}
+static bool vitaKatanaVblankWaitAt(u32 h)
+{
+	if ((h & 0x1C000000) != 0x0C000000 || (h & 1) != 0)
+		return false;
+	static const u16 code[14] = { 0x4d0b, 0xe407, 0x63f2, 0x6232, 0x72ff, 0x2322, 0x53f1, 0x6232, 0x32e0, 0x8b03,
+		0x61f2, 0x6312, 0x2338, 0x8bf1 };
+	for (int i = 0; i < 14; i++)
+		if (IReadMem16(h + i * 2) != code[i])
+			return false;
+	return true;
+}
+static bool vitaIsWaitLoopBlock(u32 vaddr)
+{
+	return vitaKatanaWaitAt(vaddr) || vitaKatanaWaitAt(vaddr - 8) || vitaKatanaWaitAt(vaddr - 0x20)
+			|| vitaKatanaVblankWaitAt(vaddr) || vitaKatanaVblankWaitAt(vaddr - 4) || vitaKatanaVblankWaitAt(vaddr - 20);
+}
+#endif
+
 bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
 {
 	blk=rbi;
@@ -1075,6 +1115,28 @@ _end:
 				blk->guest_cycles *= 10;
 		}
 		blk->guest_cycles = std::min(blk->guest_cycles, max_cycles);
+	}
+#endif
+#ifdef __vita__
+	// Per-game list of wait loop blocks the heuristic above cannot recognise (they span several blocks or
+	// call a function). Same cure: time passes faster while the game is only waiting.
+	if (config::DynarecIdleSkip && !mmu_enabled() && vitaIsWaitLoopBlock(blk->vaddr))
+	{
+		NOTICE_LOG(DYNAREC, "wait loop block at %08x: time passes 10x faster", blk->vaddr);
+		blk->guest_cycles = std::min(blk->guest_cycles * 10, max_cycles);
+	}
+	if (!config::DynarecIdleBlocks.get().empty())
+	{
+		const std::string& list = config::DynarecIdleBlocks.get();
+		for (size_t pos = 0; pos < list.size(); )
+		{
+			char *end;
+			u32 a = (u32)strtoul(list.c_str() + pos, &end, 16);
+			if (a == blk->vaddr) { blk->guest_cycles = std::min(blk->guest_cycles * 10, max_cycles); break; }
+			size_t next = list.find(',', pos);
+			if (next == std::string::npos) break;
+			pos = next + 1;
+		}
 	}
 #endif
 	blk->guest_cycles = std::round(blk->guest_cycles * 200.f / std::max(1.f, (float)config::Sh4Clock));

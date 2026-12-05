@@ -255,6 +255,10 @@ public:
 		host_gregs.clear();
 	}
 
+	// A host register that always holds this SH4 register, across blocks (-1: none). Such a register is never
+	// taken from or returned to the pool, and never spilled.
+	virtual int PinnedFReg(Sh4RegType reg) { return -1; }
+
 	virtual void Preload(u32 reg, nreg_t nreg) = 0;
 	virtual void Writeback(u32 reg, nreg_t nreg) = 0;
 
@@ -339,7 +343,10 @@ private:
 				u32 host_reg = reg->second.host_reg;
 				reg_alloced.erase(reg);
 				if (IsFloat(reg_num))
-					host_fregs.push_front((nregf_t)host_reg);
+				{
+					if (PinnedFReg(reg_num) < 0)
+						host_fregs.push_front((nregf_t)host_reg);
+				}
 				else
 					host_gregs.push_front((nreg_t)host_reg);
 			}
@@ -380,6 +387,10 @@ private:
 					}
 					host_reg = host_gregs.back();
 					host_gregs.pop_back();
+				}
+				else if (PinnedFReg(sh4reg) >= 0)
+				{
+					host_reg = PinnedFReg(sh4reg);
 				}
 				else
 				{
@@ -459,6 +470,10 @@ private:
 					host_reg = host_gregs.back();
 					host_gregs.pop_back();
 				}
+				else if (PinnedFReg(sh4reg) >= 0)
+				{
+					host_reg = PinnedFReg(sh4reg);
+				}
 				else
 				{
 					if (host_fregs.empty())
@@ -495,6 +510,8 @@ private:
 		for (auto const& reg : reg_alloced)
 		{
 			if (IsFloat(reg.first) != freg)
+				continue;
+			if (freg && PinnedFReg(reg.first) >= 0)
 				continue;
 			// Don't spill already spilled regs
 			bool pending = false;

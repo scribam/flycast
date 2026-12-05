@@ -4,6 +4,7 @@
 
 	Most of this was hacked together when i needed support for YUV-dma for thps2 ;)
 */
+#include "cfg/option.h"
 #include "pvr_mem.h"
 #include "Renderer_if.h"
 #include "ta.h"

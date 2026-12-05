@@ -2,6 +2,7 @@
 #include "ta_ctx.h"
 #include "hw/holly/holly_intc.h"
 #include "pvr_mem.h"
+#include "hw/sh4/sh4_if.h"
 
 /*
 	Threaded TA Implementation
@@ -565,6 +566,17 @@ static void DYNACALL ta_thd_data32_i(const simd256_t *data)
 		ta_handle_cmd(trans);
 	}
 }
+
+#ifdef __vita__
+// Store queue write from the dynarec: the common case (polygon data for the TA) without the two intermediate calls
+void DYNACALL ta_sq_write(u32 address, Sh4Context *ctx)
+{
+	if (likely((address & 0x01FFFFE0) < 0x800000))
+		ta_thd_data32_i((const simd256_t *)&ctx->sq_buffer[(address >> 5) & 1]);
+	else
+		TAWriteSQ(address, ctx->sq_buffer);
+}
+#endif
 
 void DYNACALL ta_vtx_data32(const SQBuffer *data)
 {
