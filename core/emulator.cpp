@@ -55,6 +55,10 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+int diag_emu_thread_id = -1;
+#endif
 
 settings_t settings;
 constexpr char const *BIOS_TITLE = "Dreamcast BIOS";
@@ -424,6 +428,21 @@ static void loadSpecialSettings()
 				|| prod_id == "MK-5118450")	// Shenmue II (EU)
 				&& !memcmp(ip_meta.disk_num, "4/4  ", 5))
 			config::WidescreenGameHacks.override(false);
+#ifdef __vita__
+		// Emulated CPU clock per game, measured on a PCH-1000: the value that gives the most frames a second
+		// without the emulation falling behind real time. A per-game config saved by the user still wins.
+		static const struct { const char *id; int clock; } vitaClocks[] = {
+			{ "RDC-0140", 70 },		// Dead or Alive 2
+			{ "MK-5105850", 100 },	// Jet Set Radio (EU)
+			{ "MK-5113650", 50 },	// Crazy Taxi 2 (EU)
+		};
+		for (const auto& e : vitaClocks)
+			if (prod_id == e.id)
+			{
+				NOTICE_LOG(BOOT, "Vita profile: SH4 clock %d MHz", e.clock);
+				config::Sh4Clock.override(e.clock);
+			}
+#endif
 	}
 	else if (settings.platform.isArcade())
 	{
@@ -1030,9 +1049,24 @@ void Emulator::start()
 	if (config::ThreadedRendering)
 	{
 		const std::lock_guard<std::mutex> lock(mutex);
+#ifdef __vita__
+		if (config::PinThreads) {
+			int rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000);
+			NOTICE_LOG(COMMON, "render thread pinned to core 2 (%x)", rc);
+		}
+#endif
 		getSh4Executor()->Start();
 		threadResult = std::async(std::launch::async, [this] {
 				ThreadName _("Flycast-emu");
+#ifdef __vita__
+				{ extern int diag_emu_thread_id; diag_emu_thread_id = sceKernelGetThreadId(); }
+#endif
+#ifdef __vita__
+				if (config::PinThreads) {
+					int rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x20000);
+					NOTICE_LOG(COMMON, "emu thread pinned to core 1 (%x)", rc);
+				}
+#endif
 				InitAudio();
 
 				try {
