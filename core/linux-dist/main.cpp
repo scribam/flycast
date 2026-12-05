@@ -369,7 +369,18 @@ int main(int argc, char* argv[])
 	vglUseTripleBuffering(GL_FALSE);
 	vglSetParamBufferSize(8_MB);	// 6 MB filled up in heavy scenes and forced partial renders
 	vglUseCachedMem(GL_TRUE);
-	vglInitWithCustomThreshold(0, 960, 544, 256_MB, 0, 0, 0, SCE_GXM_MULTISAMPLE_4X);
+	// Anti-aliasing has to be chosen before the config is loaded: read rend.VitaMSAA straight from emu.cfg (default off)
+	SceGxmMultisampleMode msaa = SCE_GXM_MULTISAMPLE_NONE;
+	if (FILE *cf = fopen("ux0:data/flycast/emu.cfg", "r"))
+	{
+		char line[256];
+		int v;
+		while (fgets(line, sizeof(line), cf) != nullptr)
+			if (sscanf(line, "rend.VitaMSAA = %d", &v) == 1)
+				msaa = v >= 4 ? SCE_GXM_MULTISAMPLE_4X : v >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE;
+		fclose(cf);
+	}
+	vglInitWithCustomThreshold(0, 960, 544, 256_MB, 0, 0, 0, msaa);
 #endif
 
 #if defined(USE_SDL)

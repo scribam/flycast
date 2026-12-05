@@ -1,3 +1,4 @@
+#include <chrono>
 /*
 	Copyright 2019 flyinghead
 
@@ -18,6 +19,11 @@
  */
 #ifdef __vita__
 #include <psp2/power.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
+#include <malloc.h>
+namespace aica { extern unsigned diag_us_aica_arm; namespace sgc { extern unsigned diag_us_aica_mix, diag_us_aica_join, diag_n_aica_join; extern unsigned diag_us_aica_finish, diag_us_aica_cdda, diag_us_aica_sema; } }
+#include <vitaGL.h>
 #endif
 #include <thread>
 #include "gui.h"
@@ -1475,14 +1481,32 @@ static std::string getFPSNotification()
 				static int diagOn = -1, diagN = 0;
 				if (diagOn < 0) { FILE *df = fopen("ux0:data/flycast/diag.txt", "r"); diagOn = df != nullptr; if (df) fclose(df); }
 				if (diagOn) {
+					// The lines are written to the log by another thread: on the memory card each one takes
+					// several milliseconds, and written from here they held up the render thread, that is the
+					// very thing being measured.
+					std::vector<std::string> diagLines;
+#pragma push_macro("NOTICE_LOG")
+#undef NOTICE_LOG
+#define NOTICE_LOG(t, ...) do { char diagBuf[768]; snprintf(diagBuf, sizeof(diagBuf), __VA_ARGS__); diagLines.emplace_back(diagBuf); } while (0)
 					extern unsigned diag_vblank_count;
 					static unsigned lastVbl = 0;
 					extern unsigned audio_underrun_count;
 					static unsigned lastUnd = 0;
 					NOTICE_LOG(RENDERER, "DIAG fps %.1f vbl %u und %u", fps, diag_vblank_count - lastVbl, audio_underrun_count - lastUnd);
-					lastUnd = audio_underrun_count;
+					lastUnd = audio_underrun_count; { extern unsigned vitaHleStripCalls(); extern unsigned vitaHleStripVerts(); extern unsigned vitaHleStripUs(); unsigned hc = vitaHleStripCalls(), hv = vitaHleStripVerts(); NOTICE_LOG(RENDERER, "DIAG hle strips %u verts %u ms %u", hc, hv, vitaHleStripUs() / 1000); } { extern int diag_emu_thread_id; static u64 lastEmu, lastRend; SceKernelThreadInfo ti; u64 e = 0, r = 0; memset(&ti, 0, sizeof(ti)); ti.size = sizeof(ti); if (diag_emu_thread_id >= 0 && sceKernelGetThreadInfo(diag_emu_thread_id, &ti) >= 0) e = ti.runClocks; memset(&ti, 0, sizeof(ti)); ti.size = sizeof(ti); if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0) r = ti.runClocks; NOTICE_LOG(RENDERER, "DIAG cpu ms emu %u render %u", (unsigned)((e - lastEmu) / 1000), (unsigned)((r - lastRend) / 1000)); lastEmu = e; lastRend = r; } { extern unsigned diag_game_frames, diag_game_rtt, diag_frames_dropped; NOTICE_LOG(RENDERER, "DIAG gframes2 rtt %u dropped %u", diag_game_rtt, diag_frames_dropped); NOTICE_LOG(RENDERER, "DIAG gframes %u", diag_game_frames); diag_game_frames = diag_game_rtt = diag_frames_dropped = 0; }
 					if (diagN % 10 == 0)
 						NOTICE_LOG(RENDERER, "DIAG power battery %.1f C charge %d%% cpu %d MHz", scePowerGetBatteryTemp() / 100.f, scePowerGetBatteryLifePercent(), scePowerGetArmClockFrequency());
+					if (diagN % 10 == 0)
+					{
+						SceKernelFreeMemorySizeInfo fm;
+						fm.size = sizeof(fm);
+						sceKernelGetFreeMemorySize(&fm);
+						{ struct mallinfo mi = mallinfo(); NOTICE_LOG(RENDERER, "DIAG heap MB: in use %u, touched %u, reserved 250", (unsigned)(mi.uordblks >> 20), (unsigned)(mi.arena >> 20)); }
+						NOTICE_LOG(RENDERER, "DIAG mem free MB: video %u of %u, vgl ram %u of %u, phycont %u, newlib %u of %u, system user %u cdram %u",
+								(unsigned)(vglMemFree(VGL_MEM_VRAM) >> 20), (unsigned)(vglMemTotal(VGL_MEM_VRAM) >> 20), (unsigned)(vglMemFree(VGL_MEM_RAM) >> 20), (unsigned)(vglMemTotal(VGL_MEM_RAM) >> 20),
+								(unsigned)(vglMemFree(VGL_MEM_PHYCONT) >> 20), (unsigned)(vglMemFree(VGL_MEM_EXTERNAL) >> 20), (unsigned)(vglMemTotal(VGL_MEM_EXTERNAL) >> 20),
+								(unsigned)(fm.size_user >> 20), (unsigned)(fm.size_cdram >> 20));
+					}
 					extern unsigned diag_us_process, diag_us_render, diag_us_wait, diag_frames;
 					NOTICE_LOG(RENDERER, "DIAG ms process %u render %u wait %u frames %u", diag_us_process / 1000, diag_us_render / 1000, diag_us_wait / 1000, diag_frames);
 					diag_us_process = diag_us_render = diag_us_wait = diag_frames = 0;
@@ -1496,7 +1520,7 @@ static std::string getFPSNotification()
 							if (diag_sched_us[si] >= 2000) sn += snprintf(sl + sn, sizeof(sl) - sn, " %p=%u", diag_sched_cb[si], diag_sched_us[si] / 1000);
 						NOTICE_LOG(RENDERER, "DIAG sched ms%s", sl);
 						{ extern unsigned diag_us_tacmd, diag_us_pass; NOTICE_LOG(RENDERER, "DIAG scene ms tacmd %u pass %u", diag_us_tacmd / 1000, diag_us_pass / 1000); diag_us_tacmd = diag_us_pass = 0; }
-						{ extern unsigned diag_n_verts, diag_n_polys, diag_n_tex, diag_us_tex; NOTICE_LOG(RENDERER, "DIAG geom verts %u polys %u texlookups %u texms %u", diag_n_verts, diag_n_polys, diag_n_tex, diag_us_tex / 1000); diag_n_verts = diag_n_polys = diag_n_tex = diag_us_tex = 0; }
+						{ extern unsigned diag_n_verts, diag_n_polys, diag_n_tex, diag_us_tex; NOTICE_LOG(RENDERER, "DIAG geom verts %u polys %u texlookups %u texms %u", diag_n_verts, diag_n_polys, diag_n_tex, diag_us_tex / 1000); { NOTICE_LOG(RENDERER, "DIAG aica ms arm7 %u mix %u joinwait %u joins %u", aica::diag_us_aica_arm / 1000, aica::sgc::diag_us_aica_mix / 1000, aica::sgc::diag_us_aica_join / 1000, aica::sgc::diag_n_aica_join); aica::diag_us_aica_arm = aica::sgc::diag_us_aica_mix = aica::sgc::diag_us_aica_join = aica::sgc::diag_n_aica_join = 0; } { NOTICE_LOG(RENDERER, "DIAG aica2 ms finish %u cdda %u sema %u", aica::sgc::diag_us_aica_finish / 1000, aica::sgc::diag_us_aica_cdda / 1000, aica::sgc::diag_us_aica_sema / 1000); aica::sgc::diag_us_aica_finish = aica::sgc::diag_us_aica_cdda = aica::sgc::diag_us_aica_sema = 0; } { extern unsigned diag_n_sq_ta; NOTICE_LOG(RENDERER, "DIAG sqta %u", diag_n_sq_ta); diag_n_sq_ta = 0; } { static int profTick; extern void dynarecProfileDump(); if (config::DynarecProfile && ++profTick % 20 == 0) dynarecProfileDump(); } { extern unsigned diag_n_draws, diag_us_rupload, diag_us_rdraw, diag_us_rlast; NOTICE_LOG(RENDERER, "DIAG draws %u", diag_n_draws); { extern unsigned diag_us_osd_draw, diag_us_osd_end; NOTICE_LOG(RENDERER, "DIAG osdms draw %u end %u", diag_us_osd_draw / 1000, diag_us_osd_end / 1000); diag_us_osd_draw = diag_us_osd_end = 0; } { extern unsigned diag_us_rpre, diag_us_rclear, diag_us_rosd; NOTICE_LOG(RENDERER, "DIAG rendms pre %u clear %u upload %u draw %u last %u osd %u", diag_us_rpre / 1000, diag_us_rclear / 1000, diag_us_rupload / 1000, diag_us_rdraw / 1000, diag_us_rlast / 1000, diag_us_rosd / 1000); diag_us_rpre = diag_us_rclear = diag_us_rosd = 0; } diag_n_draws = diag_us_rupload = diag_us_rdraw = diag_us_rlast = 0; } { extern unsigned diag_index_mismatch; if (config::CheckFastIndex) NOTICE_LOG(RENDERER, "DIAG indexcheck mismatches %u", diag_index_mismatch); } { extern unsigned diag_us_trsort, diag_n_tr; NOTICE_LOG(RENDERER, "DIAG trsort ms %u trpolys %u", diag_us_trsort / 1000, diag_n_tr); diag_us_trsort = diag_n_tr = 0; } { extern unsigned diag_n_texupd, diag_n_texupd_pal, diag_px_texupd; extern unsigned diag_n_texskip; NOTICE_LOG(RENDERER, "DIAG texupd n %u palonly %u kpx %u skipped %u", diag_n_texupd, diag_n_texupd_pal, diag_px_texupd / 1000, diag_n_texskip); diag_n_texskip = 0; diag_n_texupd = diag_n_texupd_pal = diag_px_texupd = 0; } diag_n_verts = diag_n_polys = diag_n_tex = diag_us_tex = 0; }
 						for (int si = 0; si < 32; si++) diag_sched_us[si] = 0;
 					}
 					lastVbl = diag_vblank_count;
@@ -1514,6 +1538,11 @@ static std::string getFPSNotification()
 							std::thread([] { gui_saveState(true); }).detach();
 						}
 					}
+#pragma pop_macro("NOTICE_LOG")
+					std::thread([lines = std::move(diagLines)] {
+						for (const std::string& l : lines)
+							NOTICE_LOG(RENDERER, "%s", l.c_str());
+					}).detach();
 					if (++diagN % 30 == 0) {
 						std::vector<u8> shot;
 						getScreenshot(shot, 320);
@@ -1546,7 +1575,12 @@ void gui_draw_osd()
 #endif
 		if (!toast.draw())
 		{
+			extern unsigned diag_us_osd_fps;
+			static unsigned diagPrevFps;
+			const unsigned diagF0 = (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 			std::string message = getFPSNotification();
+			diagPrevFps = (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - diagF0;
+			if (diagPrevFps > 2000) NOTICE_LOG(RENDERER, "DIAG osdfps block %u us", diagPrevFps);
 			if (!message.empty())
 			{
 				const float maxW = uiScaled(640.f);
@@ -1580,9 +1614,15 @@ void gui_draw_osd()
 	uiThreadRunner.execTasks();
 }
 
+unsigned diag_us_osd_draw, diag_us_osd_end, diag_us_osd_fps;
+static inline unsigned diagOsdNow() { return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void gui_display_osd() {
+	unsigned t0 = diagOsdNow();
 	gui_draw_osd();
+	unsigned t1 = diagOsdNow();
 	gui_endFrame(gui_is_open());
+	diag_us_osd_draw += t1 - t0;
+	diag_us_osd_end += diagOsdNow() - t1;
 }
 
 void gui_display_profiler()

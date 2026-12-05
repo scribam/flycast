@@ -356,8 +356,26 @@ extern Option<int> Sh4Clock;
 #ifdef __vita__
 extern Option<int> DynarecSmcChecks;
 extern Option<bool> DynarecIdleSkip;
+extern OptionString DynarecIdleBlocks;
 extern Option<int> Arm7Clock;
+extern Option<int> AudioStretch;
+extern Option<bool> AicaMixThread;
+extern Option<bool> AicaArmThread;
+extern Option<bool> CheckFastIndex;
+extern Option<bool> PipelineRender;
+extern Option<bool> SortOpaque;
+extern Option<bool> NoRenderWait;
+extern Option<bool> DynarecProfile;
+extern Option<bool> PinThreads;
+extern Option<bool> DynarecPinFloat;
+extern Option<bool> DynarecHleVertex;
+extern Option<bool> DynarecHleVertex2;
+extern Option<bool> DynarecHleVertex3;
+extern Option<bool> DynarecHleVertex4;
+extern Option<bool> DynarecFastVector;
 extern Option<bool> FastSorting;
+extern Option<int> VitaMSAA;
+extern Option<bool> EarlySceneRelease;
 extern Option<bool> UseSimpleShaders;
 #endif
 
