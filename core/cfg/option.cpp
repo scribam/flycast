@@ -54,6 +54,10 @@ Option<int, false> UITheme("UITheme", 0);
 // Sound
 
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
+#ifdef __vita__
+Option<bool> AicaMixThread("aica.MixThread", true);
+Option<bool> AicaArmThread("aica.ArmThread", true);
+#endif
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
 #else

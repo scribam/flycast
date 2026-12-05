@@ -110,6 +110,7 @@ template void writeRtcReg<>(u32 addr, u32 data);
 template<typename T>
 T readAicaReg(u32 addr)
 {
+	sgc::AICA_BlockJoin();
 	addr &= 0x7FFF;
 	if (sizeof(T) == 1)
 	{
@@ -151,6 +152,7 @@ static void ArmSetRST()
 template<typename T>
 void writeAicaReg(u32 addr, T data)
 {
+	sgc::AICA_BlockJoin();
 	addr &= 0x7FFF;
 
 	if (sizeof(T) == 1)
@@ -509,6 +511,7 @@ void sbTerm()
 
 void serialize(Serializer& ser)
 {
+	sgc::AICA_BlockJoin();
 	ser << arm::aica_interr;
 	ser << arm::aica_reg_L;
 	ser << arm::e68k_out;
@@ -547,6 +550,7 @@ void serialize(Serializer& ser)
 
 void deserialize(Deserializer& deser)
 {
+	sgc::AICA_BlockJoin();
 	deser >> arm::aica_interr;
 	deser >> arm::aica_reg_L;
 	deser >> arm::e68k_out;
