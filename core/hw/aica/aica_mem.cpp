@@ -33,6 +33,7 @@ static void (*midiReceiver)(u8 data);
 template<typename T>
 T readRegInternal(u32 addr)
 {
+	sgc::AICA_BlockJoin();
 	addr &= 0x7FFF;
 
 	if (addr >= 0x2800 && addr < 0x2818)
@@ -100,6 +101,7 @@ static void writeCommonReg8(u32 reg, u8 data)
 template<typename T>
 void writeRegInternal(u32 addr, T data)
 {
+	sgc::AICA_BlockJoin();
 	constexpr size_t sz = sizeof(T);
 	addr &= 0x7FFF;
 

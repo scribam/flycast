@@ -7,6 +7,11 @@
 #include "hw/sh4/sh4_sched.h"
 #include "hw/arm7/arm7.h"
 #include "hw/arm7/arm_mem.h"
+#include "cfg/option.h"
+#include <atomic>
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 
 namespace aica
 {
@@ -62,8 +67,21 @@ static void update_arm_interrupts()
 }
 
 //sh4 side
+#ifdef __vita__
+static std::atomic<bool> sh4IntsDirty;
+#endif
+
 static bool UpdateSh4Ints()
 {
+#ifdef __vita__
+	if (sgc::AICA_OnMixThread())
+	{
+		// The ARM7 is running on the mixer thread: the SH4 interrupt state belongs to the emulation thread,
+		// which updates it when it takes the block back.
+		sh4IntsDirty.store(true, std::memory_order_release);
+		return false;
+	}
+#endif
 	u32 p_ints = MCIEB->full & MCIPD->full;
 	if (p_ints)
 	{
@@ -82,11 +100,55 @@ static bool UpdateSh4Ints()
 
 AicaTimer timers[3];
 int aica_schid = -1;
-constexpr int AICA_TICK = 4535;		// 44.1 KHz
+#ifdef __vita__
+// Stepping the AICA one sample at a time means 44100 scheduler events per second, each one
+// leaving the SH4 dynarec. On the Vita that alone takes more than half of the emulation thread.
+// Run it in batches of 32 samples instead, as the older Vita port did.
+constexpr int AICA_BATCH = 32;
+#else
+constexpr int AICA_BATCH = 1;
+#endif
+#ifdef __vita__
+static int pendingSamples;	// samples stepped by timeStep() and not mixed yet
+#endif
+constexpr int AICA_TICK = 4535 * AICA_BATCH;		// 44.1 KHz
+
+#ifdef __vita__
+static int armSliceOnMixThread()
+{
+	arm::run(AICA_BATCH);
+	int n = pendingSamples;
+	pendingSamples = 0;
+	return n;
+}
+
+static void armSliceJoined()
+{
+	if (sh4IntsDirty.exchange(false))
+		UpdateSh4Ints();
+}
+#endif
 
 static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 {
-	arm::run(1);
+#ifdef __vita__
+	if (config::AicaArmThread && config::AicaMixThread && !config::DSPEnabled)
+	{
+		// ARM7 and mixer both run on another core while the SH4 goes on. Any access to the AICA from the
+		// SH4 side takes the block back first, so the SH4 sees the same register state as before.
+		sgc::AICA_BlockJoin();
+		if (sgc::AICA_BlockStartAsync(armSliceOnMixThread, armSliceJoined))
+			return AICA_TICK;
+	}
+#endif
+#ifndef __vita__
+	arm::run(AICA_BATCH);
+#endif
+#ifdef __vita__
+	arm::run(AICA_BATCH);
+	sgc::AICA_SampleBlock(pendingSamples);
+	pendingSamples = 0;
+#endif
 
 	return AICA_TICK;
 }
@@ -101,7 +163,11 @@ void timeStep()
 	SCIPD->SAMPLE_DONE = 1;
 	MCIPD->SAMPLE_DONE = 1;
 
+#ifdef __vita__
+	pendingSamples++;
+#else
 	sgc::AICA_Sample();
+#endif
 
 	//Make sure sh4/arm interrupt system is up to date
 	update_arm_interrupts();
@@ -258,6 +324,7 @@ void init()
 
 void reset(bool hard)
 {
+	sgc::AICA_BlockJoin();
 	if (hard)
 	{
 		initMem();
@@ -273,6 +340,7 @@ void reset(bool hard)
 
 void term()
 {
+	sgc::AICA_BlockJoin();
 	arm::term();
 	sgc::term();
 	termMem();

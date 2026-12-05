@@ -150,19 +150,32 @@ void gui_settings_video()
     }
 #ifdef __vita__
 	OptionCheckbox(T("Fast Sorting"), config::FastSorting, T("Use a more unsafe but faster algorithm for transparency sorting"));
+	ImGui::Text("%s", T("Anti-aliasing (restart required):"));
+	ImGui::SameLine();
+	OptionRadioButton(T("Off"), config::VitaMSAA, 0, T("Fastest"));
+	ImGui::SameLine();
+	OptionRadioButton("2x", config::VitaMSAA, 2, T("Smoother edges, more work for the GPU"));
+	ImGui::SameLine();
+	OptionRadioButton("4x", config::VitaMSAA, 4, T("Smoothest edges, most work for the GPU"));
 #endif
 	ImGui::Spacing();
 
     header(T("Rendering Options"));
     {
+#ifdef __vita__
+        // The screen is 960x544: nothing above that is visible, and 544 lines map 1:1 to the panel
+        const std::array<float, 3> scalings{ 0.5f, 1.f, 544.f / 480.f };
+        const std::array<std::string, 3> scalingsText{ T("Half"), T("Native"), "PS Vita" };
+#else
         const std::array<float, 13> scalings{ 0.5f, 1.f, 1.5f, 2.f, 2.5f, 3.f, 4.f, 4.5f, 5.f, 6.f, 7.f, 8.f, 9.f };
         const std::array<std::string, 13> scalingsText{ T("Half"), T("Native"), "x1.5", "x2", "x2.5", "x3", "x4", "x4.5", "x5", "x6", "x7", "x8", "x9" };
+#endif
         std::array<int, scalings.size()> vres;
         std::array<std::string, scalings.size()> resLabels;
         u32 selected = 0;
         for (u32 i = 0; i < scalings.size(); i++)
         {
-        	vres[i] = scalings[i] * 480;
+        	vres[i] = (int)(scalings[i] * 480 + 0.5f);
         	if (vres[i] == config::RenderResolution)
         		selected = i;
         	if (!config::Widescreen)

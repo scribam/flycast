@@ -89,6 +89,20 @@ TA_context* DequeueRender()
 	return rqueue;
 }
 
+// The render thread starts drawing this context: the next one may be queued (and parsed on another
+// thread) from now on. The context itself is recycled later with tactx_Recycle().
+void ReleaseRenderSlot(TA_context* ctx)
+{
+	verify(rqueue == ctx);
+	rqueue = nullptr;
+	frame_finished.Set();
+}
+
+void RecycleRenderContext(TA_context* ctx)
+{
+	tactx_Recycle(ctx);
+}
+
 void FinishRender(TA_context* ctx)
 {
 	if (ctx != nullptr)

@@ -51,6 +51,9 @@ using namespace vixl::aarch32;
 #include "arm_unwind.h"
 #include "oslib/virtmem.h"
 #include "emulator.h"
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 
 //#define CANONICALTEST
 
@@ -120,6 +123,10 @@ static void (*checkBlockAddr)();
 
 class Arm32Assembler;
 
+// PS Vita: FR0-FR11 live in s16-s27 (callee saved) for as long as the translated code runs. The context
+// copy is only refreshed around the few operations that read or write it (see pinnedFrStore/Load).
+static bool pinFloat;
+static constexpr int PinnedFrCount = 12;
 struct arm_reg_alloc : RegAlloc<int, int, true>
 {
 	arm_reg_alloc(Arm32Assembler& ass) : ass(ass) {}
@@ -129,6 +136,7 @@ struct arm_reg_alloc : RegAlloc<int, int, true>
 
 	void Preload_FPU(u32 reg, int nreg) override;
 	void Writeback_FPU(u32 reg, int nreg) override;
+	int PinnedFReg(Sh4RegType reg) override;
 
 	SRegister mapFReg(const shil_param& prm, int index = 0)
 	{
@@ -167,6 +175,14 @@ public:
 	void compile(RuntimeBlockInfo* block, bool force_checks, bool optimise);
 	void rewrite(Register raddr, Register rt, SRegister ft, DRegister fd, bool write, bool is_sq, mem_op_type optp);
 	void genMainLoop();
+	void pinnedFrStore() {
+		Sub(r0, r8, -(getRegOffset(reg_fr_0) - (int)sizeof(Sh4Context)));
+		Vstm(r0, NO_WRITE_BACK, DRegisterList(d8, PinnedFrCount / 2));
+	}
+	void pinnedFrLoad() {
+		Sub(r0, r8, -(getRegOffset(reg_fr_0) - (int)sizeof(Sh4Context)));
+		Vldm(r0, NO_WRITE_BACK, DRegisterList(d8, PinnedFrCount / 2));
+	}
 	void canonStart(const shil_opcode *op);
 	void canonParam(const shil_opcode *op, const shil_param *par, CanonicalParamType tp);
 	void canonCall(const shil_opcode *op, void *function);
@@ -408,14 +424,25 @@ void arm_reg_alloc::Writeback(u32 reg, int nreg)
 		ass.storeSh4Reg(Register(nreg), reg);
 }
 
+int arm_reg_alloc::PinnedFReg(Sh4RegType reg)
+{
+	if (pinFloat && reg >= reg_fr_0 && reg < reg_fr_0 + PinnedFrCount)
+		return 16 + (reg - reg_fr_0);
+	return -1;
+}
+
 void arm_reg_alloc::Preload_FPU(u32 reg, int nreg)
 {
+	if (PinnedFReg((Sh4RegType)reg) >= 0)
+		return;
 	const s32 shRegOffs = getRegOffset((Sh4RegType)reg) - sizeof(Sh4Context);
 
 	ass.Vldr(SRegister(nreg), MemOperand(r8, shRegOffs));
 }
 void arm_reg_alloc::Writeback_FPU(u32 reg, int nreg)
 {
+	if (PinnedFReg((Sh4RegType)reg) >= 0)
+		return;
 	const s32 shRegOffs = getRegOffset((Sh4RegType)reg) - sizeof(Sh4Context);
 
 	ass.Vstr(SRegister(nreg), MemOperand(r8, shRegOffs));
@@ -895,12 +922,29 @@ void Arm32Assembler::rewrite(Register raddr, Register rt, SRegister ft, DRegiste
 		case SZ_32I:
 			Mov(r1, rt);
 			break;
+#ifdef __vita__
+		// The store queue helpers take the float value in s0/d0: moving it to the core registers first
+		// is slow on this CPU and only needed when the address turns out not to be a store queue.
+		case SZ_32F:
+			if (!ft.Is(s0))
+				Vmov(s0, ft);
+			else
+				Nop();
+			break;
+		case SZ_64F:
+			if (!fd.Is(d0))
+				Vmov(d0, fd);
+			else
+				Nop();
+			break;
+#else
 		case SZ_32F:
 			Vmov(r1, ft);
 			break;
 		case SZ_64F:
 			Vmov(r2, r3, fd);
 			break;
+#endif
 		default:
 			break;
 		}
@@ -1269,9 +1313,15 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 						Vldr(d0, MemOperand(r1));
 						if (reg.IsAllocf(op->rd))
 						{
+#ifdef __vita__
+							// d0 is s0:s1: two VFP moves instead of three transfers through the core registers
+							Vmov(reg.mapFReg(op->rd, 0), s0);
+							Vmov(reg.mapFReg(op->rd, 1), s1);
+#else
 							Vmov(r0, r1, d0);
 							Vmov(reg.mapFReg(op->rd, 0), r0);
 							Vmov(reg.mapFReg(op->rd, 1), r1);
+#endif
 							// easier to do just this but we need to use a different op than 32f to distinguish during rewrite
 							//Vldr(reg.mapFReg(op->rd, 0), MemOperand(r1));
 							//Vldr(reg.mapFReg(op->rd, 1), MemOperand(r1, 4));
@@ -1305,9 +1355,15 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 						vmem_slowpath(raddr, r0, s0, d0, optp, true);
 						if (reg.IsAllocf(op->rd))
 						{
+#ifdef __vita__
+							// d0 is s0:s1: two VFP moves instead of three transfers through the core registers
+							Vmov(reg.mapFReg(op->rd, 0), s0);
+							Vmov(reg.mapFReg(op->rd, 1), s1);
+#else
 							Vmov(r0, r1, d0);
 							Vmov(reg.mapFReg(op->rd, 0), r0);
 							Vmov(reg.mapFReg(op->rd, 1), r1);
+#endif
 						}
 						else
 						{
@@ -1334,9 +1390,14 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 				{
 					if (reg.IsAllocf(op->rs2))
 					{
+#ifdef __vita__
+						Vmov(s0, reg.mapFReg(op->rs2, 0));
+						Vmov(s1, reg.mapFReg(op->rs2, 1));
+#else
 						Vmov(r2, reg.mapFReg(op->rs2, 0));
 						Vmov(r3, reg.mapFReg(op->rs2, 1));
 						Vmov(d0, r2, r3);
+#endif
 					}
 					else
 					{
@@ -1954,12 +2015,19 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 						rs3 = s3;
 					}
 				}
+#ifdef __vita__
+				// On the Cortex-A9 the multiply-accumulate is slow and holds up the whole FP pipeline:
+				// a multiply and an add give the same (unfused) result and overlap with their neighbours.
+				Vmul(s0, rs2, rs3);
+				Vadd(rd, rs1, s0);
+#else
 				if (!rd.Is(rs1))
 					Vmov(rd, rs1);
 #ifdef __ARM_FEATURE_FMA
 				Vfma(rd, rs2, rs3);
 #else
 				Vmla(rd, rs2, rs3);
+#endif
 #endif
 			}
 			break;
@@ -2016,9 +2084,15 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 				Vstr(d0, MemOperand(r8, op->rd.reg_nofs()));
 			}
 			break;
-		/* fall back to the canonical implementations for better precision
+		// Upstream falls back to the canonical (double precision) implementations for better precision.
+		// On the Vita that costs a function call and about thirty double operations per vector: optional.
+#ifdef __vita__
 		case shop_fipr:
 			{
+				if (!config::DynarecFastVector) {
+					shil_chf[op->op](op);
+					break;
+				}
 				QRegister _r1 = q0;
 				QRegister _r2 = q0;
 
@@ -2039,10 +2113,19 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 				//VFP
 				SRegister fs2 = _r2.Is(q0) ? s0 : s4;
 
+#ifdef __vita__
+				// the four products at once, then the sums in the same order as before
+				(void)fs2;
+				Vmul(F32, q0, _r1, _r2);
+				Vadd(reg.mapFReg(op->rd), s0, s1);
+				Vadd(reg.mapFReg(op->rd), reg.mapFReg(op->rd), s2);
+				Vadd(reg.mapFReg(op->rd), reg.mapFReg(op->rd), s3);
+#else
 				Vmul(reg.mapFReg(op->rd), s0, fs2);
 				Vmla(reg.mapFReg(op->rd), s1, SRegister(fs2.GetCode() + 1));
 				Vmla(reg.mapFReg(op->rd), s2, SRegister(fs2.GetCode() + 2));
 				Vmla(reg.mapFReg(op->rd), s3, SRegister(fs2.GetCode() + 3));
+#endif
 #else			
 				Vmul(q0, _r1, _r2);
 				Vpadd(d0, d0, d1);
@@ -2053,6 +2136,10 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 
 		case shop_ftrv:
 			{
+				if (!config::DynarecFastVector) {
+					shil_chf[op->op](op);
+					break;
+				}
 				Register rdp = r1;
 				Sub(r2, r8, -op->rs2.reg_nofs());
 				Sub(r1, r8, -op->rs1.reg_nofs());
@@ -2062,6 +2149,24 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 					Sub(r0, r8, -op->rd.reg_nofs());
 				}
 	
+#ifdef __vita__
+				if (true)
+				{
+					// Same products and the same order of sums as the scalar version below, four lanes at a time:
+					// 7 instructions instead of 22. q8-q11 hold the matrix columns, q0 the vector.
+					Vldm(r2, NO_WRITE_BACK, DRegisterList(d16, 8));
+					Vldm(r1, NO_WRITE_BACK, DRegisterList(d0, 2));
+					Vmul(F32, q1, q8, d0, 0);
+					Vmul(F32, q2, q9, d0, 1);
+					Vmul(F32, q3, q10, d1, 0);
+					Vmul(F32, q0, q11, d1, 1);
+					Vadd(F32, q1, q1, q2);
+					Vadd(F32, q1, q1, q3);
+					Vadd(F32, q1, q1, q0);
+					Vstm(rdp, NO_WRITE_BACK, DRegisterList(d2, 2));
+					break;
+				}
+#endif
 #if 1
 				//f0,f1,f2,f3	  : vin
 				//f4,f5,f6,f7     : out
@@ -2113,7 +2218,7 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 #endif
 			}
 			break;
-			*/
+#endif
 		case shop_frswap:
 			Sub(r0, r8, -op->rs1.reg_nofs());
 			Sub(r1, r8, -op->rd.reg_nofs());
@@ -2154,17 +2259,836 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 	}
 }
 
+#ifdef __vita__
+// Native version of one routine of Sega's graphics library, found at 8c101ba6 in Dead or Alive 2 (USA):
+// the loop that transforms, lights and sends a triangle strip to the tile accelerator through the store
+// queues. Translated block by block it takes most of the emulation thread; as native code the same
+// arithmetic costs a fraction. The routine is recognised by its code (position independent), never by
+// the game, and every register and memory write is left as the original leaves it.
+#include <arm_neon.h>
+namespace vitahle
+{
+// On this CPU the scalar multiply-accumulate (vmla) takes 10 cycles and does not overlap with anything, and
+// the compiler uses it for every a*b+c. The vector unit does the same work several times faster.
+static inline float dot4(float32x4_t a, float32x4_t b)
+{
+	float32x4_t m = vmulq_f32(a, b);
+	float32x2_t h = vadd_f32(vget_low_f32(m), vget_high_f32(m));
+	return vget_lane_f32(vpadd_f32(h, h), 0);
+}
+static inline u32 rd32(u32 a)
+{
+	if (likely((a & 0x1C000000) == 0x0C000000)) {
+		u32 v;
+		memcpy(&v, &mem_b[a & RAM_MASK], 4);
+		return v;
+	}
+	return ReadMem32(a);
+}
+static inline float rdf(u32 a) { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; }
+static inline float32x2_t ldv2(u32 a)
+{
+	if (likely((a & 0x1C000000) == 0x0C000000))
+		return vld1_f32((const float *)&mem_b[a & RAM_MASK]);
+	const float t[2] = { rdf(a), rdf(a + 4) };
+	return vld1_f32(t);
+}
+static inline u32 bits(float f) { u32 v; memcpy(&v, &f, 4); return v; }
+static inline float fromBits(u32 v) { float f; memcpy(&f, &v, 4); return f; }
+static inline void wr32(Sh4Context *ctx, u32 a, u32 v)
+{
+	if (likely((a >> 26) == 0x38))
+		memcpy((u8 *)ctx->sq_buffer + (a & 0x3c), &v, 4);
+	else if ((a & 0x1C000000) == 0x0C000000)
+		memcpy(&mem_b[a & RAM_MASK], &v, 4);
+	else {
+		WriteMem32(a, v);
+	}
+}
+static inline void wrPair(Sh4Context *ctx, u32 a, float lo, float hi)
+{
+	wr32(ctx, a, bits(lo));
+	wr32(ctx, a + 4, bits(hi));
+}
+static inline void pref(Sh4Context *ctx, u32 a)
+{
+	if ((a >> 26) == 0x38)
+	{
+		ctx->doSqWrite(a, ctx);
+	}
+	else if ((a & 0x1C000000) == 0x0C000000)
+		__builtin_prefetch(&mem_b[a & RAM_MASK]);
+}
+static inline u32 ftrc(float f)
+{
+	if (f != f) return 0x80000000;
+	if (f >= 2147483520.f) return 0x7fffffff;
+	if (f <= -2147483648.f) return 0x80000000;
+	return (u32)(s32)f;
+}
+
+__attribute__((noinline)) static int stripBody(Sh4Context *ctx)
+{
+	u32 r0, r1 = ctx->r[1], r2, r3, r4 = ctx->r[4], r5 = ctx->r[5], r6 = ctx->r[6], r7 = ctx->r[7], r14;
+	const u32 r8 = ctx->r[8];
+	float f0 = ctx->fr[0], f1 = ctx->fr[1], f2 = ctx->fr[2], f3 = ctx->fr[3], f4, f5, f6 = ctx->fr[6], f7 = ctx->fr[7];
+	float f8 = ctx->fr[8], f9 = ctx->fr[9], f10 = ctx->fr[10], f11 = ctx->fr[11];
+	const float f15 = ctx->fr[15];
+	const float32x4_t m0 = vld1q_f32(ctx->xf), m1 = vld1q_f32(ctx->xf + 4), m2 = vld1q_f32(ctx->xf + 8), m3 = vld1q_f32(ctx->xf + 12);
+	const float32x4_t v12 = vld1q_f32(ctx->fr + 12);
+	u32 fpul = ctx->fpul;
+	int verts = 0;
+	// the RAM base and mask, read once: the compiler cannot prove that the stores leave them alone
+	u8 *const ram = &mem_b[0];
+	const u32 rmask = RAM_MASK;
+	auto rd32 = [ram, rmask](u32 a) -> u32 {
+		if (likely((a & 0x1C000000) == 0x0C000000)) { u32 v; memcpy(&v, ram + (a & rmask), 4); return v; }
+		return ReadMem32(a);
+	};
+	auto rdf = [&rd32](u32 a) -> float { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; };
+	auto ldv2 = [ram, rmask](u32 a) -> float32x2_t {
+		if (likely((a & 0x1C000000) == 0x0C000000)) return vld1_f32((const float *)(ram + (a & rmask)));
+		return vitahle::ldv2(a);
+	};
+	auto pref = [ram, rmask, ctx](u32, u32 a) {
+		if ((a >> 26) == 0x38) ctx->doSqWrite(a, ctx);
+		else if ((a & 0x1C000000) == 0x0C000000) __builtin_prefetch(ram + (a & rmask));
+	};
+
+
+	r2 = 309;
+	r3 = rd32(r4); r4 += 4;
+	r6 -= 32;
+	r0 = rd32(r4);
+	r14 = r4;
+	if ((r0 & 1) == 0) {
+		r4 += 32;
+		r14 = rd32(r14 + 4);
+		r4 -= 24;
+		r14 += r4;
+	}
+	else
+		r4 += 32;
+	// Everything stays in the vector unit: on this CPU each trip between scalar and vector code, and each
+	// multiply-accumulate, costs more than the whole transform.
+	float32x2_t xy = ldv2(r14); r14 += 8;
+	const float32x4_t U = vsetq_lane_f32(0.f, vld1q_f32(ctx->fr + 8), 3);
+	static const uint32_t maskMidA[4] = { 0, ~0u, ~0u, 0 }, mask0A[4] = { ~0u, 0, 0, 0 };
+	const uint32x4_t maskMid = vld1q_u32(maskMidA), mask0 = vld1q_u32(mask0A);
+	const float32x2_t zero2 = vdup_n_f32(0.f);
+	float32x4_t outA = vdupq_n_f32(0.f), outB = outA;
+	float f11s = ctx->fr[11];
+	for (;;)
+	{
+		verts++;
+		const float32x2_t zw = ldv2(r14); r14 += 8;
+		r7 = r6;
+		r6 += 64;
+		r5 += 32;
+		const float32x2_t n01 = ldv2(r14); r14 += 8;
+		const float32x2_t n23 = vset_lane_f32(0.f, vadd_f32(vrev64_f32(zw), zero2), 1);
+		const float32x4_t v = vaddq_f32(vaddq_f32(vmulq_lane_f32(m0, xy, 0), vmulq_lane_f32(m1, xy, 1)),
+				vaddq_f32(vmulq_lane_f32(m2, zw, 0), m3));
+		const float32x4_t pr = vmulq_f32(v12, vcombine_f32(n01, n23));
+		const float32x2_t hs = vadd_f32(vget_low_f32(pr), vget_high_f32(pr));
+		const float32x2_t d3 = vpadd_f32(hs, hs);
+		r3--;
+		r0 = rd32(r4); r4 += 4;
+		r1 = r14;
+		bool viaC0e;
+		if (r3 != 0)
+		{
+			viaC0e = (r0 & 1) != 0;
+			r14 = rd32(r4); r4 += 4;
+		}
+		else
+		{
+			r7 = (u32)((s32)r6 >> 1);
+			if ((s32)r0 <= 0 || (r0 & 128) == 0) {
+				r4 -= 28;
+				viaC0e = true;
+			}
+			else {
+				r3 = rd32(r4); r4 += 4;
+				r0 = rd32(r4); r4 += 4;
+				r14 = rd32(r4); r4 += 4;
+				viaC0e = (r0 & 1) != 0;
+			}
+		}
+		if (viaC0e) {
+			r4 += 24;
+			r14 = r4 - 32;
+			pref(0, r4);
+		}
+		else {
+			pref(0, r4);
+			r14 += r4;
+			pref(0, r14);
+		}
+		f11s = dot4(vcombine_f32(n01, vtrn_f32(n23, d3).val[0]), U);
+		const float f3d = vget_lane_f32(d3, 0);
+		const float inv = 1.f / vgetq_lane_f32(v, 0);
+		float o2 = f15, o3 = 0.f;
+		if (f3d > 0.f)
+		{
+			o2 += f3d;
+			fpul = ftrc(f11s);
+			r0 = fpul;
+			const bool g = (s32)r0 > (s32)r2;
+			r0 <<= 2;
+			if (g)
+				o3 = rdf(r0 + r8);
+		}
+		else
+			fpul = bits(f15);
+		const float32x4_t vinv = vdupq_n_f32(inv);
+		outA = vbslq_f32(maskMid, vmulq_f32(v, vinv), vbslq_f32(mask0, v, vinv));
+		outB = vcombine_f32(ldv2(r1), vset_lane_f32(o3, vdup_n_f32(o2), 1));
+		r6 -= 32;
+		if (likely((r6 >> 26) == 0x38 && (r6 & 31) == 0))
+		{
+			float *q = (float *)((u8 *)ctx->sq_buffer + (r6 & 0x20));
+			vst1q_f32(q, outA);
+			vst1q_f32(q + 4, outB);
+			memcpy(q, &r7, 4);
+		}
+		else
+		{
+			wrPair(ctx, r6 + 24, vgetq_lane_f32(outB, 2), vgetq_lane_f32(outB, 3));
+			wrPair(ctx, r6 + 16, vgetq_lane_f32(outB, 0), vgetq_lane_f32(outB, 1));
+			wrPair(ctx, r6 + 8, vgetq_lane_f32(outA, 2), vgetq_lane_f32(outA, 3));
+			wrPair(ctx, r6, vgetq_lane_f32(outA, 0), vgetq_lane_f32(outA, 1));
+			wr32(ctx, r6, r7);
+		}
+		if (r3 == 0)
+			break;
+		xy = ldv2(r14); r14 += 8;
+		pref(0, r6);
+	}
+	f0 = vgetq_lane_f32(outB, 0); f1 = vgetq_lane_f32(outB, 1); f2 = vgetq_lane_f32(outB, 2); f3 = vgetq_lane_f32(outB, 3);
+	f4 = vgetq_lane_f32(outA, 0); f5 = vgetq_lane_f32(outA, 1); f6 = vgetq_lane_f32(outA, 2); f7 = vgetq_lane_f32(outA, 3);
+	f11 = f11s;
+	pref(0, r6);
+	r6 += 32;
+	ctx->r[0] = r0; ctx->r[1] = r1; ctx->r[2] = r2; ctx->r[3] = r3; ctx->r[4] = r4; ctx->r[5] = r5;
+	ctx->r[6] = r6; ctx->r[7] = r7; ctx->r[14] = r14;
+	ctx->fr[0] = f0; ctx->fr[1] = f1; ctx->fr[2] = f2; ctx->fr[3] = f3; ctx->fr[4] = f4; ctx->fr[5] = f5;
+	ctx->fr[6] = f6; ctx->fr[7] = f7; ctx->fr[8] = f8; ctx->fr[9] = f9; ctx->fr[10] = f10; ctx->fr[11] = f11;
+	ctx->fpul = fpul;
+	ctx->sr.T = 1;
+	// time: about 45 cycles a vertex in the original, scaled like every block
+	ctx->cycle_counter -= (int)(verts * 45 * 200 / std::max(1, (int)config::Sh4Clock));
+	return verts;
+}
+
+static void DYNACALL ninjaStripLit(Sh4Context *ctx)
+{
+	stripBody(ctx);
+}
+
+// The second variant of the same routine (8c101a52 in the game it was found in): no specular term, two
+// vertices per turn of the loop, kept alternately in fv4 and fv8. Same faithful transcription: every
+// register ends up with the value the original leaves in it.
+__attribute__((noinline)) static int stripBodyDiffuse(Sh4Context *ctx)
+{
+	u32 r0 = ctx->r[0], r1 = ctx->r[1], r2, r3, r4 = ctx->r[4], r5 = ctx->r[5], r6 = ctx->r[6], r14;
+	const float f15 = ctx->fr[15];
+	const float32x4_t m0 = vld1q_f32(ctx->xf), m1 = vld1q_f32(ctx->xf + 4), m2 = vld1q_f32(ctx->xf + 8), m3 = vld1q_f32(ctx->xf + 12);
+	const float32x4_t v12 = vld1q_f32(ctx->fr + 12);
+	float32x4_t q4, q8 = vld1q_f32(ctx->fr + 8);
+	float32x2_t d0;
+	float fr2, fr3;
+	bool T, lastB;
+	int verts = 0;
+	u8 *const ram = &mem_b[0];
+	const u32 rmask = RAM_MASK;
+	auto rd32 = [ram, rmask](u32 a) -> u32 {
+		if (likely((a & 0x1C000000) == 0x0C000000)) { u32 v; memcpy(&v, ram + (a & rmask), 4); return v; }
+		return ReadMem32(a);
+	};
+	auto ldv2 = [ram, rmask](u32 a) -> float32x2_t {
+		if (likely((a & 0x1C000000) == 0x0C000000)) return vld1_f32((const float *)(ram + (a & rmask)));
+		return vitahle::ldv2(a);
+	};
+	auto pref = [ram, rmask, ctx](u32 a) {
+		if ((a >> 26) == 0x38) ctx->doSqWrite(a, ctx);
+		else if ((a & 0x1C000000) == 0x0C000000) __builtin_prefetch(ram + (a & rmask));
+	};
+	// xy, then z: the fourth component is 1 when the transform runs
+	auto ftrv = [&](float32x2_t xy, float32x2_t zw) -> float32x4_t {
+		return vaddq_f32(vaddq_f32(vmulq_lane_f32(m0, xy, 0), vmulq_lane_f32(m1, xy, 1)),
+				vaddq_f32(vmulq_lane_f32(m2, zw, 0), m3));
+	};
+	auto lightDot = [&]() -> float {
+		const float32x2_t hi = vset_lane_f32(fr3, vdup_n_f32(fr2), 1);
+		return dot4(v12, vcombine_f32(d0, hi));
+	};
+	// (x, y/w, z/w, 1/w) with x kept as it is: the first word is overwritten by the control word
+	static const uint32_t maskMidA[4] = { 0, ~0u, ~0u, 0 }, mask0A[4] = { ~0u, 0, 0, 0 };
+	const uint32x4_t maskMid = vld1q_u32(maskMidA), mask0 = vld1q_u32(mask0A);
+	auto project = [&](float32x4_t v) -> float32x4_t {
+		const float32x4_t vinv = vdupq_n_f32(1.f / vgetq_lane_f32(v, 0));
+		return vbslq_f32(maskMid, vmulq_f32(v, vinv), vbslq_f32(mask0, v, vinv));
+	};
+	// the four pairs the original stores with pre-decrement, and the control word on top
+	auto emit = [&](float32x4_t pos, float32x2_t uv, float i0, float i1) {
+		const float32x4_t outB = vcombine_f32(uv, vset_lane_f32(i1, vdup_n_f32(i0), 1));
+		r6 -= 32;
+		if (likely((r6 >> 26) == 0x38 && (r6 & 31) == 0))
+		{
+			float *q = (float *)((u8 *)ctx->sq_buffer + (r6 & 0x20));
+			vst1q_f32(q, pos);
+			vst1q_f32(q + 4, outB);
+			memcpy(q, &r2, 4);
+		}
+		else
+		{
+			wrPair(ctx, r6 + 24, vgetq_lane_f32(outB, 2), vgetq_lane_f32(outB, 3));
+			wrPair(ctx, r6 + 16, vgetq_lane_f32(outB, 0), vgetq_lane_f32(outB, 1));
+			wrPair(ctx, r6 + 8, vgetq_lane_f32(pos, 2), vgetq_lane_f32(pos, 3));
+			wrPair(ctx, r6, vgetq_lane_f32(pos, 0), vgetq_lane_f32(pos, 1));
+			wr32(ctx, r6, r2);
+		}
+	};
+
+	r3 = rd32(r4); r4 += 4;
+	r6 += 32;
+	r0 = rd32(r4);
+	r14 = r4;
+	r4 += 32;
+	if ((r0 & 1) == 0) {
+		r14 = rd32(r14 + 4);
+		r4 -= 24;
+		r14 += r4;
+	}
+	{
+		const float32x2_t xy = ldv2(r14); r14 += 8;
+		r2 = r6;
+		const float32x2_t zw = ldv2(r14); r14 += 8;
+		fr2 = 0.f + vget_lane_f32(zw, 1);
+		fr3 = 0.f;
+		d0 = ldv2(r14); r14 += 8;
+		q4 = ftrv(xy, zw);
+	}
+	for (;;)
+	{
+		// vertex in fv4
+		verts++;
+		r0 = rd32(r4); r4 += 4;
+		r3--;
+		T = r3 == 0;
+		q4 = project(q4);
+		r1 = rd32(r4); r4 += 4;
+		fr3 = lightDot();
+		if (T)
+		{
+			const bool more = (s32)r0 > 0;
+			fr2 = f15;
+			r2 = (u32)((s32)r6 >> 1);
+			if (more)
+				r3 = r1;
+			if (!more || (r0 & 128) == 0) {
+				r4 += 48;
+				r1 = r14;
+				pref(r4);
+				r4 -= 48;
+				lastB = false;
+				break;
+			}
+			r0 = rd32(r4); r4 += 4;
+			r1 = rd32(r4); r4 += 4;
+			if ((r0 & 1) == 0)
+				r1 += r4;
+			else {
+				r1 = r4 - 8;
+				r4 += 24;
+			}
+		}
+		else
+		{
+			fr2 = f15;
+			if ((r0 & 1) == 0)
+				r1 += r4;
+			else {
+				r1 = r4 - 8;
+				r4 += 24;
+			}
+		}
+		{
+			const bool lit = fr3 > 0.f;
+			const float32x2_t uv = ldv2(r14);
+			r4 += 32;
+			const float32x2_t xy = ldv2(r1); r1 += 8;
+			if (lit)
+				fr2 += fr3;
+			fr3 = 0.f;
+			r3--;
+			T = r3 == 0;
+			pref(r4);
+			r4 -= 32;
+			const float32x2_t zw = ldv2(r1); r1 += 8;
+			emit(q4, uv, fr2, fr3);
+			fr2 = 0.f + vget_lane_f32(zw, 1);
+			d0 = ldv2(r1); r1 += 8;
+			r5 += 32;
+			q8 = ftrv(xy, zw);
+			r2 = r6;
+			pref(r6);
+			r6 += 64;
+		}
+		// vertex in fv8
+		verts++;
+		r0 = rd32(r4); r4 += 4;
+		r14 = rd32(r4); r4 += 4;
+		fr3 = lightDot();
+		const float32x4_t rawB = q8;
+		q8 = project(q8);
+		if (T)
+		{
+			const bool more = (s32)r0 > 0;
+			fr2 = f15;
+			r2 = (u32)((s32)r6 >> 1);
+			if (more)
+				r3 = r14;
+			if (!more || (r0 & 128) == 0) {
+				r4 += 48;
+				pref(r4);
+				r4 -= 48;
+				// the original divides only after copying fv8 to fv4: fv8 keeps the undivided values
+				q4 = q8;
+				q8 = rawB;
+				lastB = true;
+				break;
+			}
+			r0 = rd32(r4); r4 += 4;
+			r14 = rd32(r4); r4 += 4;
+			if ((r0 & 1) == 0)
+				r14 += r4;
+			else {
+				r14 = r4 - 8;
+				r4 += 24;
+			}
+		}
+		else
+		{
+			fr2 = f15;
+			if ((r0 & 1) == 0)
+				r14 += r4;
+			else {
+				r14 = r4 - 8;
+				r4 += 24;
+			}
+		}
+		{
+			const bool lit = fr3 > 0.f;
+			const float32x2_t uv = ldv2(r1);
+			r4 += 32;
+			const float32x2_t xy = ldv2(r14); r14 += 8;
+			if (lit)
+				fr2 += fr3;
+			fr3 = 0.f;
+			pref(r4);
+			r4 -= 32;
+			const float32x2_t zw = ldv2(r14); r14 += 8;
+			emit(q8, uv, fr2, fr3);
+			fr2 = 0.f + vget_lane_f32(zw, 1);
+			d0 = ldv2(r14); r14 += 8;
+			r5 += 32;
+			q4 = ftrv(xy, zw);
+			r2 = r6;
+			pref(r6);
+			r6 += 64;
+		}
+	}
+	// last vertex of the last strip, always from fv4 (fv8 is copied there first)
+	(void)lastB;
+	T = fr3 > 0.f;
+	const float32x2_t uvLast = ldv2(r1);
+	q8 = vcombine_f32(vget_low_f32(q8), uvLast);
+	if (T)
+		fr2 += fr3;
+	fr3 = 0.f;
+	emit(q4, uvLast, fr2, fr3);
+	r4 -= 8;
+	r5 += 32;
+	pref(r6);
+	r6 += 32;
+
+	ctx->r[0] = r0; ctx->r[1] = r1; ctx->r[2] = r2; ctx->r[3] = r3; ctx->r[4] = r4; ctx->r[5] = r5;
+	ctx->r[6] = r6; ctx->r[14] = r14;
+	vst1_f32(ctx->fr, d0);
+	ctx->fr[2] = fr2; ctx->fr[3] = fr3;
+	vst1q_f32(ctx->fr + 4, q4);
+	vst1q_f32(ctx->fr + 8, q8);
+	ctx->fpul = bits(f15);
+	ctx->sr.T = T;
+	ctx->cycle_counter -= (int)(verts * 40 * 200 / std::max(1, (int)config::Sh4Clock));
+	return verts;
+}
+
+static void DYNACALL ninjaStripDiffuse(Sh4Context *ctx)
+{
+	stripBodyDiffuse(ctx);
+}
+
+static bool ninjaStripDiffuseAt(u32 vaddr)
+{
+	if ((vaddr & 0x1C000001) != 0x0C000000 || IReadMem16(vaddr) != 0x6346 || IReadMem16(vaddr + 2) != 0x7620)
+		return false;
+	u32 h = 0x811c9dc5;
+	for (u32 a = vaddr; a < vaddr + 170 * 2; a += 2)
+		h = (h ^ IReadMem16(a)) * 0x01000193;
+	return h == 0x710cecc9;
+}
+
+// Two small routines of the same graphics library, called once a vertex by the path that clips strips:
+// transform and light one vertex, and write it to the store queue.
+static void DYNACALL ninjaVertexXform(Sh4Context *ctx)
+{
+	u32 r4 = ctx->r[4];
+	const u32 first = rd32(r4);
+	u32 src;
+	int ins;
+	if (first & 1) {
+		src = r4;
+		pref(ctx, r4 + 64);
+		r4 += 32;
+		ins = 27;
+	}
+	else {
+		src = r4 + 8 + rd32(r4 + 4);
+		pref(ctx, r4 + 40);
+		r4 += 8;
+		ins = 31;
+	}
+	const float32x2_t xy = ldv2(src), zn = ldv2(src + 8), d0 = ldv2(src + 16);
+	const float32x4_t m0 = vld1q_f32(ctx->xf), m1 = vld1q_f32(ctx->xf + 4), m2 = vld1q_f32(ctx->xf + 8), m3 = vld1q_f32(ctx->xf + 12);
+	const float32x4_t q4 = vaddq_f32(vaddq_f32(vmulq_lane_f32(m0, xy, 0), vmulq_lane_f32(m1, xy, 1)),
+			vaddq_f32(vmulq_lane_f32(m2, zn, 0), m3));
+	// normal: (fr0, fr1, fr2, 0)
+	const float32x4_t nrm = vcombine_f32(d0, vset_lane_f32(0.f, zn, 0));
+	const float32x4_t nrm2 = vcombine_f32(d0, vrev64_f32(vset_lane_f32(0.f, zn, 0)));
+	(void)nrm;
+	const float dotL = dot4(vld1q_f32(ctx->fr + 12), nrm2);
+	// second product: (fr8, fr9, fr10, 0) with (fr0, fr1, fr2, dotL)
+	const float32x4_t v8 = vsetq_lane_f32(0.f, vld1q_f32(ctx->fr + 8), 3);
+	const float fr11 = dot4(v8, vsetq_lane_f32(dotL, nrm2, 3));
+	const float w = vgetq_lane_f32(q4, 3);
+	float fr2 = ctx->fr[15], fr3 = 0.f;
+	if (dotL > 0.f)
+	{
+		const u32 r8 = ctx->r[8];
+		fr2 += dotL;
+		if (r8 == 0) {
+			ctx->r[1] = 1;
+			ins += 8;
+		}
+		else if (r8 & 1) {
+			ctx->r[1] = 1;
+			fr2 = 1.f;
+			ins += 13;
+		}
+		else {
+			ctx->r[1] = 309;
+			const s32 idx = (s32)ftrc(fr11);
+			if (idx > 309) {
+				fr3 = fromBits(rd32((u32)idx * 4 + r8));
+				ins += 22;
+			}
+			else
+				ins += 20;
+		}
+	}
+	else
+		ins += 5;
+	vst1_f32(ctx->fr, d0);
+	ctx->fr[2] = fr2;
+	ctx->fr[3] = fr3;
+	vst1q_f32(ctx->fr + 4, q4);
+	ctx->fr[4] = w;
+	ctx->fr[7] = 1.f / vgetq_lane_f32(q4, 0);
+	ctx->fr[11] = fr11;
+	const u32 wb = bits(w);
+	ctx->fpul = wb;
+	ctx->r[0] = wb;
+	ctx->r[2] = src + 24;
+	ctx->r[4] = r4;
+	ctx->sr.T = ctx->r[12] > wb;
+	ctx->cycle_counter -= ins * 200 / std::max(1, (int)config::Sh4Clock);
+}
+
+static bool ninjaVertexXformAt(u32 vaddr)
+{
+	if ((vaddr & 0x1C000001) != 0x0C000000 || IReadMem16(vaddr) != 0x6042 || IReadMem16(vaddr + 2) != 0xc801)
+		return false;
+	u32 h = 0x811c9dc5;
+	for (u32 a = vaddr; a < vaddr + 73 * 2; a += 2)
+		h = (h ^ IReadMem16(a)) * 0x01000193;
+	return h == 0xde254b42;
+}
+
+static void DYNACALL ninjaVertexEmit(Sh4Context *ctx)
+{
+	const u32 r6 = ctx->r[6], r2in = ctx->r[2];
+	const float32x2_t uv = ldv2(r2in);
+	const float inv = ctx->fr[7];
+	const float fr5 = ctx->fr[5] * inv, fr6 = ctx->fr[6] * inv;
+	const bool last = --ctx->r[3] == 0;
+	const u32 ctrl = last ? (u32)((s32)(r6 + 16) >> 1) : r6;
+	const float32x2_t i23 = vld1_f32(ctx->fr + 2);
+	if (likely((r6 >> 26) == 0x38 && (r6 & 31) == 0))
+	{
+		float *q = (float *)((u8 *)ctx->sq_buffer + (r6 & 0x20));
+		memcpy(q, &ctrl, 4);
+		q[1] = fr5;
+		q[2] = fr6;
+		q[3] = inv;
+		vst1q_f32(q + 4, vcombine_f32(uv, i23));
+	}
+	else
+	{
+		wrPair(ctx, r6 + 24, vget_lane_f32(i23, 0), vget_lane_f32(i23, 1));
+		wrPair(ctx, r6 + 16, vget_lane_f32(uv, 0), vget_lane_f32(uv, 1));
+		wrPair(ctx, r6 + 8, fr6, inv);
+		wrPair(ctx, r6, ctx->fr[4], fr5);
+		wr32(ctx, r6, ctrl);
+	}
+	vst1_f32(ctx->fr, uv);
+	ctx->fr[5] = fr5;
+	ctx->fr[6] = fr6;
+	ctx->r[2] = last ? ctrl : r6 + 16;
+	ctx->r[5] += 32;
+	ctx->sr.T = last;
+	pref(ctx, r6);
+	ctx->r[6] = r6 + 32;
+	ctx->cycle_counter -= (last ? 20 : 18) * 200 / std::max(1, (int)config::Sh4Clock);
+}
+
+static bool ninjaVertexEmitAt(u32 vaddr)
+{
+	if ((vaddr & 0x1C000001) != 0x0C000000 || IReadMem16(vaddr) != 0xf3fd || IReadMem16(vaddr + 2) != 0x7620)
+		return false;
+	u32 h = 0x811c9dc5;
+	for (u32 a = vaddr; a < vaddr + 25 * 2; a += 2)
+		h = (h ^ IReadMem16(a)) * 0x01000193;
+	return h == 0x2e2f1026;
+}
+
+
+// Third routine of the same family: separate triangles, three vertices each, lit with the specular table.
+__attribute__((noinline)) static void DYNACALL ninjaTriLit(Sh4Context *ctx)
+{
+	u8 *const ram = &mem_b[0];
+	const u32 rmask = RAM_MASK;
+	auto rd32 = [ram, rmask](u32 a) -> u32 {
+		if (likely((a & 0x1C000000) == 0x0C000000)) { u32 v; memcpy(&v, ram + (a & rmask), 4); return v; }
+		return ReadMem32(a);
+	};
+	auto ldv2 = [ram, rmask](u32 a) -> float32x2_t {
+		if (likely((a & 0x1C000000) == 0x0C000000)) return vld1_f32((const float *)(ram + (a & rmask)));
+		return vitahle::ldv2(a);
+	};
+	auto pref = [ram, rmask, ctx](u32 a) {
+		if ((a >> 26) == 0x38) ctx->doSqWrite(a, ctx);
+		else if ((a & 0x1C000000) == 0x0C000000) __builtin_prefetch(ram + (a & rmask));
+	};
+	const float32x4_t m0 = vld1q_f32(ctx->xf), m1 = vld1q_f32(ctx->xf + 4), m2 = vld1q_f32(ctx->xf + 8), m3 = vld1q_f32(ctx->xf + 12);
+	const float32x4_t v12 = vld1q_f32(ctx->fr + 12);
+	const float32x4_t v8 = vsetq_lane_f32(0.f, vld1q_f32(ctx->fr + 8), 3);
+	const float f15 = ctx->fr[15];
+	const u32 r8 = ctx->r[8];
+	u32 r4 = ctx->r[4], r5 = ctx->r[5], r6 = ctx->r[6], r0, r1, r3 = 3, r7, r9, r14;
+	u32 fpul;
+	float fr2, fr3, fr11, inv;
+	float32x4_t q4;
+	float32x2_t uv;
+	int verts = 0;
+
+	r9 = rd32(r4); r4 += 4;
+	r6 -= 32;
+	r0 = rd32(r4);
+	r14 = r4;
+	r4 += 32;
+	if ((r0 & 1) == 0) {
+		r14 = rd32(r14 + 4);
+		r4 -= 24;
+		r14 += r4;
+	}
+	float32x2_t xy = ldv2(r14); r14 += 8;
+	for (;;)
+	{
+		const float32x2_t zn = ldv2(r14); r14 += 8;
+		r7 = r6;
+		fr2 = 0.f + vget_lane_f32(zn, 1);
+		r6 += 64;
+		r5 += 32;
+		const float32x2_t d0 = ldv2(r14); r14 += 8;
+		q4 = vaddq_f32(vaddq_f32(vmulq_lane_f32(m0, xy, 0), vmulq_lane_f32(m1, xy, 1)),
+				vaddq_f32(vmulq_lane_f32(m2, zn, 0), m3));
+		r3--;
+		r0 = rd32(r4); r4 += 4;
+		r1 = r14;
+		const float32x4_t nrm = vcombine_f32(d0, vset_lane_f32(fr2, vdup_n_f32(0.f), 0));
+		const float dotL = dot4(v12, nrm);
+		bool inlineNext;
+		if (r3 != 0) {
+			r14 = rd32(r4); r4 += 4;
+			inlineNext = (r0 & 1) != 0;
+		}
+		else {
+			r7 = (u32)((s32)r6 >> 1);
+			if (--r9 == 0) {
+				r4 -= 28;
+				inlineNext = true;
+			}
+			else {
+				r14 = rd32(r4); r4 += 4;
+				r3 = 3;
+				inlineNext = (r0 & 1) != 0;
+			}
+		}
+		inv = 1.f / vgetq_lane_f32(q4, 0);
+		if (inlineNext) {
+			r4 += 24;
+			r14 = r4 - 32;
+			pref(r4);
+		}
+		else {
+			pref(r4);
+			r14 += r4;
+			pref(r14);
+		}
+		fr11 = dot4(v8, vsetq_lane_f32(dotL, nrm, 3));
+		fpul = bits(f15);
+		fr2 = f15;
+		fr3 = 0.f;
+		if (dotL > 0.f)
+		{
+			fr2 += dotL;
+			const u32 idx = ftrc(fr11);
+			fpul = idx;
+			if ((s32)idx > 309)
+				fr3 = fromBits(rd32(idx * 4 + r8));
+			r0 = idx << 2;
+		}
+		uv = ldv2(r1);
+		const float32x4_t pos = vmulq_n_f32(q4, inv);
+		const float32x4_t outB = vcombine_f32(uv, vset_lane_f32(fr3, vdup_n_f32(fr2), 1));
+		r6 -= 32;
+		if (likely((r6 >> 26) == 0x38 && (r6 & 31) == 0))
+		{
+			float *q = (float *)((u8 *)ctx->sq_buffer + (r6 & 0x20));
+			vst1q_f32(q, pos);
+			q[3] = inv;
+			vst1q_f32(q + 4, outB);
+			memcpy(q, &r7, 4);
+		}
+		else
+		{
+			wrPair(ctx, r6 + 24, fr2, fr3);
+			wrPair(ctx, r6 + 16, vget_lane_f32(uv, 0), vget_lane_f32(uv, 1));
+			wrPair(ctx, r6 + 8, vgetq_lane_f32(pos, 2), inv);
+			wrPair(ctx, r6, vgetq_lane_f32(q4, 0), vgetq_lane_f32(pos, 1));
+			wr32(ctx, r6, r7);
+		}
+		verts++;
+		pref(r6);
+		if (r3 == 0)
+			break;
+		xy = ldv2(r14); r14 += 8;
+	}
+	r6 += 32;
+	ctx->r[0] = r0; ctx->r[1] = r1; ctx->r[2] = 309; ctx->r[3] = 0;
+	ctx->r[4] = r4; ctx->r[5] = r5; ctx->r[6] = r6; ctx->r[7] = r7; ctx->r[9] = 0; ctx->r[14] = r14;
+	vst1_f32(ctx->fr, uv);
+	ctx->fr[2] = fr2; ctx->fr[3] = fr3;
+	ctx->fr[4] = vgetq_lane_f32(q4, 0);
+	ctx->fr[5] = vgetq_lane_f32(q4, 1) * inv;
+	ctx->fr[6] = vgetq_lane_f32(q4, 2) * inv;
+	ctx->fr[7] = inv;
+	ctx->fr[11] = fr11;
+	ctx->fpul = fpul;
+	ctx->sr.T = 1;
+	ctx->cycle_counter -= (int)(verts * 40 * 200 / std::max(1, (int)config::Sh4Clock));
+}
+
+static bool ninjaTriLitAt(u32 vaddr)
+{
+	if ((vaddr & 0x1C000001) != 0x0C000000 || IReadMem16(vaddr) != 0xe27f || IReadMem16(vaddr + 2) != 0xe303)
+		return false;
+	u32 h = 0x811c9dc5;
+	for (u32 a = vaddr; a < vaddr + 104 * 2; a += 2)
+		h = (h ^ IReadMem16(a)) * 0x01000193;
+	return h == 0x149f5809;
+}
+
+
+static bool ninjaStripLitAt(u32 vaddr)
+{
+	if ((vaddr & 0x1C000001) != 0x0C000000 || IReadMem16(vaddr) != 0xe27f || IReadMem16(vaddr + 2) != 0x6346)
+		return false;
+	u32 h = 0x811c9dc5;
+	for (u32 a = vaddr; a < vaddr + 107 * 2; a += 2)
+		h = (h ^ IReadMem16(a)) * 0x01000193;
+	return h == 0x2b62475d;
+}
+}
+
+#endif
+
 void Arm32Assembler::compile(RuntimeBlockInfo* block, bool force_checks, bool optimise)
 {
 	block->code = (DynarecCodeEntryPtr)codeBuffer.get();
+#ifdef __vita__
+	void *hleRoutine = nullptr;
+	if (config::DynarecHleVertex && !mmu_enabled())
+	{
+		if (vitahle::ninjaStripLitAt(block->vaddr))
+			hleRoutine = (void *)vitahle::ninjaStripLit;
+		else if (config::DynarecHleVertex2 && vitahle::ninjaStripDiffuseAt(block->vaddr))
+			hleRoutine = (void *)vitahle::ninjaStripDiffuse;
+		else if (config::DynarecHleVertex3 && vitahle::ninjaVertexXformAt(block->vaddr))
+			hleRoutine = (void *)vitahle::ninjaVertexXform;
+		else if (config::DynarecHleVertex3 && vitahle::ninjaVertexEmitAt(block->vaddr))
+			hleRoutine = (void *)vitahle::ninjaVertexEmit;
+		else if (config::DynarecHleVertex4 && vitahle::ninjaTriLitAt(block->vaddr))
+			hleRoutine = (void *)vitahle::ninjaTriLit;
+	}
+	if (hleRoutine != nullptr)
+	{
+		NOTICE_LOG(DYNAREC, "graphics library strip routine at %08x: native version", block->vaddr);
+		u8 *start = GetCursorAddress<u8 *>();
+		// the native routine works on the registers in memory: bring the pinned ones there and back
+		if (pinFloat)
+			pinnedFrStore();
+		Sub(r0, r8, sizeof(Sh4Context));
+		call(hleRoutine);
+		if (pinFloat)
+			pinnedFrLoad();
+		loadSh4Reg(r4, reg_pr);
+		block->BlockType = BET_DynamicRet;
+		block->relink_offset = GetCursorOffset();
+		block->relink_data = 0;
+		relinkBlock((DynaRBI *)block);
+		Finalize();
+		codeBuffer.advance(GetCursorOffset());
+		u8 *end = GetCursorAddress<u8 *>();
+		block->host_opcodes = (end - start) / 4;
+		block->host_code_size = end - (u8 *)block->code;
+		return;
+	}
+#endif
 
 	//reg alloc
 	static constexpr std::array<int, 6> alloc_regs = { 5, 6, 7, 9, 10, 11 };
 	static constexpr std::array<int, 5> alloc_regs_mmu = { 5, 6, 7, 10, 11 };
 	static constexpr std::array<int, 16> alloc_fpu = { 16, 17, 18, 19, 20, 21, 22, 23,
 					24, 25, 26, 27, 28, 29, 30, 31 };
+	static constexpr std::array<int, 4> alloc_fpu_pinned = { 28, 29, 30, 31 };
 	if (mmu_enabled())
 		reg.DoAlloc(block, alloc_regs_mmu, alloc_fpu);
+	else if (pinFloat)
+		reg.DoAlloc(block, alloc_regs, alloc_fpu_pinned);
 	else
 		reg.DoAlloc(block, alloc_regs, alloc_fpu);
 
@@ -2269,7 +3193,23 @@ void Arm32Assembler::compile(RuntimeBlockInfo* block, bool force_checks, bool op
 		if (i != 0)
 			reg.OpBegin(op, i);
 
+		bool frStore = false, frLoad = false;
+		if (pinFloat)
+		{
+			auto touches = [](const shil_param& prm) {
+				return prm.is_reg() && prm.count() > 2 && prm._reg < reg_fr_0 + PinnedFrCount && prm._reg + prm.count() > reg_fr_0;
+			};
+			const bool all = op->op == shop_ifb || op->op == shop_sync_fpscr || op->op == shop_frswap;
+			frLoad = all || touches(op->rd) || touches(op->rd2);
+			frStore = frLoad || touches(op->rs1) || touches(op->rs2) || touches(op->rs3);
+		}
+		if (frStore)
+			pinnedFrStore();
+
 		compileOp(block, op, optimise);
+
+		if (frLoad)
+			pinnedFrLoad();
 
 		reg.OpEnd(op);
 	}
@@ -2407,9 +3347,15 @@ void Arm32Assembler::genMainLoop()
 	{
 		// r8: context
 		Mov(r8, r0);
+#ifdef __vita__
+		pinFloat = config::DynarecPinFloat;
+		if (pinFloat)
+			pinnedFrLoad();
+#endif
 	}
 	else
 	{
+		pinFloat = false;
 		Sub(sp, sp, 4);
 		unwinder.allocStack(0, 8);
 		Push(r0);									// push context
@@ -2472,6 +3418,8 @@ void Arm32Assembler::genMainLoop()
 
 // cleanup:
 	Bind(&cleanup);
+	if (pinFloat && !mmu_enabled())
+		pinnedFrStore();
 	if (mmu_enabled())
 		Add(sp, sp, 8);	// pop context & alignment
 	{
@@ -2561,6 +3509,36 @@ void Arm32Assembler::genMainLoop()
 
 			_mem_hndl_SQ32[optp - SZ_32I][reg] = GetCursorAddress<const void *>();
 
+#ifdef __vita__
+			if (optp == SZ_64F)
+			{
+				Label slow;
+				Lsr(r1, r0, 26);
+				Cmp(r1, 0x38);
+				And(r1, r0, 0x3F);
+				Add(r1, r1, r8);
+				B(ne, &slow);
+				Vstr(d0, MemOperand(r1, getRegOffset(reg_sq_buffer) - sizeof(Sh4Context)));
+				Bx(lr);
+				Bind(&slow);
+				Vmov(r2, r3, d0);
+				jump((void *)&addrspace::write64);
+			}
+			else if (optp == SZ_32F)
+			{
+				Label slow;
+				And(r3, r0, 0x3F);
+				Lsr(r2, r0, 26);
+				Add(r3, r3, r8);
+				Cmp(r2, 0x38);
+				B(ne, &slow);
+				Vstr(s0, MemOperand(r3, getRegOffset(reg_sq_buffer) - sizeof(Sh4Context)));
+				Bx(lr);
+				Bind(&slow);
+				Vmov(r1, s0);
+				jump((void *)&addrspace::write32);
+			}
+#else
 			if (optp == SZ_64F)
 			{
 				Lsr(r1, r0, 26);
@@ -2570,6 +3548,7 @@ void Arm32Assembler::genMainLoop()
 				jump((void *)&addrspace::write64, ne);
 				Strd(r2, r3, MemOperand(r1, getRegOffset(reg_sq_buffer) - sizeof(Sh4Context)));
 			}
+#endif
 			else
 			{
 				And(r3, Register(reg), 0x3F);

@@ -444,8 +444,13 @@ void BaseTextureCacheData::ComputeHash()
 	}
 }
 
+
 bool BaseTextureCacheData::Update()
 {
+#ifdef __vita__
+	const TextureType prevTexType = tex_type;
+	const bool prevGpuPalette = gpuPalette;
+#endif
 	//texture state tracking stuff
 	Updates++;
 	dirty = 0;
@@ -517,6 +522,24 @@ bool BaseTextureCacheData::Update()
 		}
 	}
 	bool dumpReplacedTexture = false;
+#ifdef __vita__
+	// VRAM is write-protected by page: a game that streams data next to its textures marks them dirty
+	// every frame although their content is the same. Decoding and uploading them again is slow here,
+	// hashing them is not: skip the update when the data hasn't changed.
+	if (!custom_texture.enabled() && !config::DumpTextures && !tcw.StrideSel)
+	{
+		const u32 oldHash = texture_hash;
+		ComputeHash();
+		if (Updates > 1 && oldHash == texture_hash)
+		{
+			tex_type = prevTexType;
+			gpuPalette = prevGpuPalette;
+			protectVRam();
+			size = originalSize;
+			return true;
+		}
+	}
+#endif
 	if (custom_texture.enabled())
 	{
 		u32 oldHash = texture_hash;

@@ -1,3 +1,4 @@
+#include <chrono>
 #include "glcache.h"
 #include "gles.h"
 #include "quad.h"
@@ -929,7 +930,10 @@ void findGLVersion()
 		{
 			gl.gl_version = "GLES2";
 			gl.glsl_version_header = "";
+#ifndef __vita__
+			// vitaGL handles 32-bit indices: keeping them avoids converting the whole index list every frame
 			gl.index_type = GL_UNSIGNED_SHORT;
+#endif
 			gl.prim_restart_supported = false;
 			gl.prim_restart_fixed_supported = false;
 			gl.single_channel_format = GL_ALPHA;
@@ -1440,7 +1444,7 @@ bool OpenGLRenderer::Init()
 	return true;
 }
 
-static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image_format)
+static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image_format, const u8 *premade = nullptr)
 {
 	glActiveTexture(texture_slot);
 	if (fogTextureId == 0)
@@ -1457,7 +1461,10 @@ static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image
 	}
 
 	u8 temp_tex_buffer[256];
-	MakeFogTexture(temp_tex_buffer);
+	if (premade != nullptr)
+		memcpy(temp_tex_buffer, premade, sizeof(temp_tex_buffer));
+	else
+		MakeFogTexture(temp_tex_buffer);
 
 #ifndef __vita__
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1473,7 +1480,7 @@ static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image
 	glActiveTexture(GL_TEXTURE0);
 }
 
-static void updatePaletteTexture(GLenum texture_slot)
+static void updatePaletteTexture(GLenum texture_slot, const u32 *palette = palette32_ram)
 {
 	glActiveTexture(texture_slot);
 	if (paletteTextureId == 0)
@@ -1492,7 +1499,7 @@ static void updatePaletteTexture(GLenum texture_slot)
 #ifndef __vita__
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 #endif
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, palette32_ram);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, palette);
 	glCheck();
 
 	glActiveTexture(GL_TEXTURE0);
@@ -1530,16 +1537,70 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
 }
 
+#ifdef __vita__
+// Fog table and palette are captured while the emulation waits for the parse, uploaded by the render thread
+static u8 fogSnapshot[256];
+static u32 paletteSnapshot[1024];
+static bool fogSnapshotPending, paletteSnapshotPending;
+
+void OpenGLRenderer::ProcessParse(TA_context *ctx)
+{
+	if (resetTextureCache)
+	{
+		if (!rend_lock_gl_from_parser())
+			throw FlycastException("parse cancelled");
+		TexCache.Clear();
+		resetTextureCache = false;
+		rendGlMutex.unlock();
+	}
+	if (rendGlMutex.try_lock())
+	{
+		// only when the render thread isn't drawing: it may still use the textures of the previous frame
+		TexCache.Cleanup();
+		rendGlMutex.unlock();
+	}
+	if (updateFogTable && config::Fog) {
+		updateFogTable = false;
+		MakeFogTexture(fogSnapshot);
+		fogSnapshotPending = true;
+	}
+	if (updatePalette) {
+		updatePalette = false;
+		memcpy(paletteSnapshot, palette32_ram, sizeof(paletteSnapshot));
+		paletteSnapshotPending = true;
+	}
+	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+}
+
+void OpenGLRenderer::ProcessFinish(TA_context *ctx)
+{
+	gl.rendContext = &ctx->rend;
+	if (fogSnapshotPending) {
+		fogSnapshotPending = false;
+		updateFogTexture((u8 *)FOG_TABLE, getFogTextureSlot(), gl.single_channel_format, fogSnapshot);
+	}
+	if (paletteSnapshotPending) {
+		paletteSnapshotPending = false;
+		updatePaletteTexture(getPaletteTextureSlot(), paletteSnapshot);
+	}
+	if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)
+		GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
+}
+#endif
+
 static void upload_vertex_indices()
 {
 	if (gl.index_type == GL_UNSIGNED_SHORT)
 	{
 		static std::vector<u16> short_idx;
-		short_idx.clear();
-		short_idx.reserve(gl.rendContext->idx.size());
-		for (u32 i : gl.rendContext->idx)
-			short_idx.push_back(i);
-		gl.vbo.idxs->update(short_idx.data(), short_idx.size() * sizeof(u16));
+		const size_t idxCount = gl.rendContext->idx.size();
+		if (short_idx.size() < idxCount)
+			short_idx.resize(idxCount);
+		const u32 *idxSrc = gl.rendContext->idx.data();
+		u16 *idxDst = short_idx.data();
+		for (size_t i = 0; i < idxCount; i++)
+			idxDst[i] = (u16)idxSrc[i];
+		gl.vbo.idxs->update(short_idx.data(), idxCount * sizeof(u16));
 	}
 	else
 		gl.vbo.idxs->update(gl.rendContext->idx.data(), gl.rendContext->idx.size() * sizeof(decltype(*gl.rendContext->idx.data())));

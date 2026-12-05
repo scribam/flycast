@@ -29,6 +29,11 @@
 #include "serialize.h"
 
 #include <algorithm>
+#include <atomic>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/processmgr.h>
+#endif
 #include <cmath>
 
 #undef FAR
@@ -1462,6 +1467,7 @@ ChannelEx ChannelEx::Chans[64];
 
 void init()
 {
+	AICA_BlockJoin();
 	ChannelEx::initAll();
 	beep.init();
 	dsp::init();
@@ -1469,6 +1475,7 @@ void init()
 
 void term()
 {
+	AICA_BlockJoin();
 	dsp::term();
 }
 
@@ -1544,6 +1551,8 @@ constexpr int CDDA_SIZE = 2352 / 2;
 static s16 cdda_sector[CDDA_SIZE];
 static u32 cdda_index = CDDA_SIZE;
 
+static void finishSample(SampleType mixl, SampleType mixr);
+
 void AICA_Sample()
 {
 	SampleType mixl,mixr;
@@ -1552,14 +1561,184 @@ void AICA_Sample()
 	memset(dsp::state.MIXS, 0, sizeof(dsp::state.MIXS));
 
 	ChannelEx::StepAll(mixl,mixr);
-	
+
+	finishSample(mixl, mixr);
+}
+
+// Mixes up to 32 samples, one channel at a time instead of one sample at a time: the channel state
+// stays in the cache and channels that are off cost nothing. Register writes made by the ARM7 during
+// the block are heard at the next block. The DSP needs per-sample mixing, so it keeps the old path.
+static SampleType blockL[32], blockR[32];
+static int blockCount;
+
+static void mixBlock()
+{
+	memset(blockL, 0, sizeof(blockL));
+	memset(blockR, 0, sizeof(blockR));
+	memset(dsp::state.MIXS, 0, sizeof(dsp::state.MIXS));
+	for (ChannelEx& channel : Chans)
+	{
+		if (!channel.enabled)
+			continue;
+		for (int i = 0; i < blockCount; i++)
+			channel.Step(blockL[i], blockR[i]);
+	}
+}
+
+#ifdef __vita__
+// The channels of a block are mixed on another core while the SH4 keeps running. The emulation thread
+// takes the block back (AICA_BlockJoin) before anything else can touch the channels: the next ARM7
+// slice, an AICA register access, a savestate. So the mixer never runs together with code that reads or
+// writes the channel state, and the result is the same as mixing in place.
+enum { BLOCK_IDLE, BLOCK_MIXING, BLOCK_MIXED };
+static std::atomic<int> blockState { BLOCK_IDLE };
+static SceUID mixSema = -1;
+static SceUID mixThreadId = -1;
+static std::atomic<bool> mixSleeping { false };
+// Optional work done by the mixer thread before mixing (the ARM7 slice): returns the number of samples.
+// blockPost runs on the emulation thread once the block has been taken back.
+static int (*blockPre)();
+static void (*blockPost)();
+static constexpr unsigned MIX_STACK_SIZE = 0x80000;
+static uintptr_t mixStackLo, mixStackHi;
+
+static int mixThreadMain(SceSize, void *)
+{
+	char stackTop;
+	mixStackHi = (uintptr_t)&stackTop + 1024;
+	mixStackLo = mixStackHi - MIX_STACK_SIZE;
+	for (;;)
+	{
+		mixSleeping.store(true);
+		if (blockState.load() != BLOCK_MIXING)
+			sceKernelWaitSema(mixSema, 1, nullptr);
+		mixSleeping.store(false);
+		if (blockState.load(std::memory_order_acquire) != BLOCK_MIXING)
+			continue;
+		if (blockPre != nullptr)
+			blockCount = std::min(blockPre(), 32);
+		mixBlock();
+		blockState.store(BLOCK_MIXED, std::memory_order_release);
+	}
+	return 0;
+}
+#endif
+
+bool AICA_OnMixThread()
+{
+#ifdef __vita__
+	char here;
+	return (uintptr_t)&here - mixStackLo < mixStackHi - mixStackLo;
+#else
+	return false;
+#endif
+}
+
+void AICA_BlockJoin()
+{
+#ifdef __vita__
+	int state = blockState.load(std::memory_order_acquire);
+	if (state == BLOCK_IDLE)
+		return;
+	if (AICA_OnMixThread())
+		// the ARM7 running on the mixer thread reads or writes an AICA register: it owns the block
+		return;
+	if (state == BLOCK_MIXING)
+	{
+		while (state == BLOCK_MIXING)
+			state = blockState.load(std::memory_order_acquire);
+	}
+	blockState.store(BLOCK_IDLE, std::memory_order_relaxed);
+	for (int i = 0; i < blockCount; i++)
+		finishSample(blockL[i], blockR[i]);
+	if (blockPost != nullptr)
+		blockPost();
+#endif
+}
+
+#ifdef __vita__
+static bool startMixThread()
+{
+	if (mixThreadId < 0)
+	{
+		mixSema = sceKernelCreateSema("aicaMix", 0, 0, 1, nullptr);
+		mixThreadId = sceKernelCreateThread("aicaMix", mixThreadMain, 0x10000100 - 10, MIX_STACK_SIZE, 0, 0, nullptr);
+		if (mixSema >= 0 && mixThreadId >= 0)
+		{
+			// the fourth core is mostly left to the system: ask for it, keep the default if refused
+			int rc = sceKernelChangeThreadCpuAffinityMask(mixThreadId, 0x80000);
+			NOTICE_LOG(AICA, "aicaMix thread: fourth core %s (%x)", rc >= 0 ? "granted" : "refused", rc);
+			sceKernelStartThread(mixThreadId, 0, nullptr);
+		}
+		else
+			mixThreadId = -1;
+	}
+	return mixThreadId >= 0;
+}
+#endif
+
+// Runs pre() then the mix of the samples it returns on the mixer thread. The caller must have joined.
+bool AICA_BlockStartAsync(int (*pre)(), void (*post)())
+{
+#ifdef __vita__
+	if (config::DSPEnabled || !startMixThread())
+		return false;
+	blockPre = pre;
+	blockPost = post;
+	blockState.store(BLOCK_MIXING);
+	if (mixSleeping.load())
+		sceKernelSignalSema(mixSema, 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+void AICA_SampleBlock(int count)
+{
+	AICA_BlockJoin();
+	if (config::DSPEnabled)
+	{
+		for (int i = 0; i < count; i++)
+			AICA_Sample();
+		return;
+	}
+	blockCount = std::min(count, 32);
+#ifdef __vita__
+	if (config::AicaMixThread)
+	{
+		if (startMixThread())
+		{
+			blockPre = nullptr;
+			blockPost = nullptr;
+			blockState.store(BLOCK_MIXING, std::memory_order_release);
+			sceKernelSignalSema(mixSema, 1);
+			return;
+		}
+	}
+#endif
+#ifdef __vita__
+	mixBlock();
+#else
+	mixBlock();
+#endif
+	for (int i = 0; i < blockCount; i++)
+		finishSample(blockL[i], blockR[i]);
+}
+
+static void finishSample(SampleType mixl, SampleType mixr)
+{
 	//OK , generated all Channels  , now DSP/ect + final mix ;p
 	//CDDA EXTS input
 	
 	if (cdda_index >= CDDA_SIZE)
 	{
 		cdda_index = 0;
+#ifdef __vita__
 		libCore_CDDA_Sector(cdda_sector);
+#else
+		libCore_CDDA_Sector(cdda_sector);
+#endif
 	}
 	s32 EXTS0L = cdda_sector[cdda_index];
 	s32 EXTS0R = cdda_sector[cdda_index+1];
@@ -1630,6 +1809,7 @@ void AICA_Sample()
 
 void serialize(Serializer& ser)
 {
+	AICA_BlockJoin();
 	for (const ChannelEx& channel : Chans)
 	{
 		ser << channel.SA;
@@ -1666,6 +1846,7 @@ void serialize(Serializer& ser)
 
 void deserialize(Deserializer& deser)
 {
+	AICA_BlockJoin();
 	for (ChannelEx& channel : Chans)
 	{
 		channel.quiet = true;

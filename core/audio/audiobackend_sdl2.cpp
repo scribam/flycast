@@ -9,6 +9,7 @@
 #include <atomic>
 #include <mutex>
 
+
 class SDLAudioBackend : AudioBackend
 {
 	SDL_AudioDeviceID audiodev {};
@@ -18,6 +19,8 @@ class SDLAudioBackend : AudioBackend
 	uint32_t *sample_buffer;
 	unsigned sample_buffer_size = 0;
 	unsigned sample_count = 0;
+	float stretchRatio = 1.f;
+	float stretchPhase = 0.f;
 	SDL_AudioCVT audioCvt;
 
 	SDL_AudioDeviceID recorddev {};
@@ -33,6 +36,44 @@ class SDLAudioBackend : AudioBackend
 		// Wait until there's enough samples to feed the kraken
 		unsigned oslen = len / sizeof(uint32_t);
 		unsigned islen = backend->needs_resampling ? std::ceil(oslen / backend->audioCvt.len_ratio) : oslen;
+#ifdef __vita__
+		// When the emulation runs below full speed the buffer drains and every callback that finds it
+		// short plays silence: the sound breaks up. Instead, follow the fill level and play what is there
+		// a little slower (lower pitch, no gaps). At full speed the buffer stays full and nothing changes.
+		const int maxStretch = std::min(50, std::max(0, (int)config::AudioStretch));
+		if (!backend->needs_resampling && maxStretch > 0)
+		{
+			const float target = oslen * 2.f;	// fill level at which the sound plays at normal speed
+			float want = std::min(1.f, std::max(1.f - maxStretch / 100.f, backend->sample_count / target));
+			backend->stretchRatio += 0.2f * (want - backend->stretchRatio);
+			float ratio = backend->stretchRatio;
+			if (ratio > 0.995f && backend->stretchPhase == 0.f)
+				ratio = 1.f;
+			unsigned need = (unsigned)(backend->stretchPhase + oslen * ratio) + 2;
+			if (ratio < 1.f && backend->sample_count >= need)
+			{
+				const s16 *in = (const s16 *)&backend->sample_buffer[0];
+				s16 *out = (s16 *)stream;
+				float pos = backend->stretchPhase;
+				for (unsigned i = 0; i < oslen; i++)
+				{
+					unsigned ip = (unsigned)pos;
+					float f = pos - ip;
+					out[i * 2] = (s16)(in[ip * 2] + (in[ip * 2 + 2] - in[ip * 2]) * f);
+					out[i * 2 + 1] = (s16)(in[ip * 2 + 1] + (in[ip * 2 + 3] - in[ip * 2 + 1]) * f);
+					pos += ratio;
+				}
+				unsigned used = (unsigned)pos;
+				backend->stretchPhase = pos - used;
+				memmove(&backend->sample_buffer[0], &backend->sample_buffer[used], (backend->sample_count - used) * sizeof(uint32_t));
+				backend->sample_count -= used;
+				backend->stream_mutex.unlock();
+				backend->read_wait.Set();
+				return;
+			}
+			backend->stretchPhase = 0.f;
+		}
+#endif
 
 		if (backend->sample_count < islen)
 		{

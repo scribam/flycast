@@ -28,6 +28,22 @@ Option<bool> DynarecEnabled("Dynarec.Enabled", true);
 Option<int> Sh4Clock("Sh4Clock", 200);
 #ifdef __vita__
 Option<int> DynarecSmcChecks("Dynarec.smcChecks", 0);
+Option<bool> DynarecIdleSkip("Dynarec.idleskip", true);
+OptionString DynarecIdleBlocks("Dynarec.IdleBlocks", "");
+Option<bool> AicaMixThread("aica.MixThread", true);
+Option<bool> AicaArmThread("aica.ArmThread", true);
+Option<bool> PipelineRender("rend.PipelineRender", false);
+Option<bool> SortOpaque("rend.SortOpaque", false);
+Option<bool> NoRenderWait("rend.NoRenderWait", false);
+Option<bool> PinThreads("Vita.PinThreads", false);
+Option<bool> DynarecPinFloat("Dynarec.PinFloat", true);
+Option<bool> DynarecHleVertex("Dynarec.HleVertex", true);
+Option<bool> DynarecHleVertex2("Dynarec.HleVertex2", true);
+Option<bool> DynarecHleVertex3("Dynarec.HleVertex3", true);
+Option<bool> DynarecHleVertex4("Dynarec.HleVertex4", true);
+Option<bool> DynarecFastVector("Dynarec.FastVector", false);	// PS Vita: mix the sound channels on another core
+Option<int> AudioStretch("aica.Stretch", 30);	// PS Vita: when the game runs slow, play the sound up to this percent slower instead of leaving gaps (0: off)
+Option<int> Arm7Clock("aica.Arm7Clock", 100);	// percent of the real AICA ARM7 speed
 #endif
 
 // General
@@ -98,6 +114,8 @@ Option<bool> PerStripSorting("rend.PerStripSorting");
 #ifdef __vita__
 Option<bool> UseSimpleShaders("rend.UseSimpleShaders", true);
 Option<bool> FastSorting("rend.FastSorting", true);
+Option<int> VitaMSAA("rend.VitaMSAA", 0);	// PS Vita: 0 (off), 2 or 4 samples. Read at start, before the config is loaded
+Option<bool> EarlySceneRelease("rend.EarlySceneRelease", true);
 #endif
 #ifdef __APPLE__
 Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", false);
@@ -115,7 +133,11 @@ Option<int> CrosshairSize("rend.CrosshairSize", 40);
 Option<int> SkipFrame("ta.skip");
 Option<int> MaxThreads("pvr.MaxThreads", 3);
 Option<int> AutoSkipFrame("pvr.AutoSkipFrame", 0);
+#ifdef __vita__
+Option<int> RenderResolution("rend.Resolution", 544);	// the panel is 960x544
+#else
 Option<int> RenderResolution("rend.Resolution", 480);
+#endif
 Option<bool> IntegerScale("rend.IntegerScale", false);
 Option<bool> LinearInterpolation("rend.LinearInterpolation", true);
 Option<bool> VSync("rend.vsync", true);

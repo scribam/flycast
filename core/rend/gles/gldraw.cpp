@@ -508,8 +508,10 @@ void MainVertexArray::defineVtxAttribs()
 	glEnableVertexAttribArray(VERTEX_UV_ARRAY);
 	glVertexAttribPointer(VERTEX_UV_ARRAY, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex,u));
 
+#ifndef __vita__
 	glEnableVertexAttribArray(VERTEX_NORM_ARRAY);
 	glVertexAttribPointer(VERTEX_NORM_ARRAY, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, nx));
+#endif
 }
 
 static void bindMainVBO()

@@ -157,6 +157,10 @@ static int sh4_sched_elapsed(sched_list& sched)
 		return -1;
 }
 
+#ifdef __vita__
+#include <chrono>
+#endif
+
 static void handle_cb(sched_list& sched)
 {
 	int remain = sched.end - sched.start;

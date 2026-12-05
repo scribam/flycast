@@ -66,7 +66,10 @@ static void DYNACALL sqWrite_nommu_area_3_nonvmem(u32 dest, Sh4Context *ctx)
 	memcpy((SQBuffer *)&pmem[dest & (RAM_MASK - 0x1F)], &ctx->sq_buffer[(dest >> 5) & 1], sizeof(SQBuffer));
 }
 
-static void DYNACALL sqWriteTA(u32 dest, Sh4Context *ctx)
+#ifdef __vita__
+void DYNACALL ta_sq_write(u32 address, Sh4Context *ctx);
+#endif
+[[maybe_unused]] static void DYNACALL sqWriteTA(u32 dest, Sh4Context *ctx)
 {
 	TAWriteSQ(dest, ctx->sq_buffer);
 }
@@ -94,7 +97,11 @@ void setSqwHandler()
 			break;
 
 		case 4:
+#ifdef __vita__
+			ctx.doSqWrite = &ta_sq_write;
+#else
 			ctx.doSqWrite = &sqWriteTA;
+#endif
 			break;
 
 		default:

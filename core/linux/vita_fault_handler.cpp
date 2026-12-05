@@ -11,7 +11,7 @@
 #include "hw/mem/mem_watch.h"
 
 static KuKernelAbortHandler nextHandler;
-static __thread bool threadInFault = false;
+static __thread int threadInFault = 0;
 
 void context_to_segfault(host_context_t *hostctx, void *segfault_ctx)
 {
@@ -30,20 +30,24 @@ void context_from_segfault(host_context_t *hostctx, void *segfault_ctx)
 	hostctx->pc = abortContext->pc;
 }
 
+
 void abortHandler(KuKernelAbortContext *abortContext)
 {
 	// Ram watcher for net rollback
 	if (memwatch::writeAccess((u8 *)abortContext->FAR))
 		return;
 	// code protection in RAM
-	if (bm_RamWriteAccess((u8*)abortContext->FAR))
+	if (bm_RamWriteAccess((u8*)abortContext->FAR)) {
 		return;
+	}
 	// texture protection in VRAM
-	if (VramLockedWrite((u8*)abortContext->FAR))
+	if (VramLockedWrite((u8*)abortContext->FAR)) {
 		return;
+	}
 	// FPCB jump table protection
-	if (addrspace::bm_lockedWrite((u8*)abortContext->FAR))
+	if (addrspace::bm_lockedWrite((u8*)abortContext->FAR)) {
 		return;
+	}
 
 #if FEAT_SHREC == DYNAREC_JIT
 	// fast mem access rewriting
@@ -55,12 +59,15 @@ void abortHandler(KuKernelAbortContext *abortContext)
 		return;
 	}
 #endif
-	if (!threadInFault)
+	// The pages being remapped can stay unreachable for hundreds of milliseconds at start, and the fault
+	// can hit this handler's own callees: wait and retry instead of giving up at the first nested fault.
+	if (threadInFault < 50)
 	{
-		threadInFault = true;
-		ERROR_LOG(COMMON, "Memory remap race condition detected for address %p (0x%08X) Waiting 10 ms...", (void *)abortContext->FAR, *(uint32_t *)abortContext->FAR);
+		threadInFault++;
+		if (threadInFault == 1)
+			ERROR_LOG(COMMON, "Memory remap race condition detected for address %p. Waiting 10 ms...", (void *)abortContext->FAR);
 		sceKernelDelayThread(10 * 1000);
-		threadInFault = false;
+		threadInFault--;
 
 		return;
 	}

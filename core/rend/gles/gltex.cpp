@@ -563,8 +563,21 @@ BaseTextureCacheData *OpenGLRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 	TextureCacheData* tf = TexCache.getTextureCacheData(tsp, tcw, area);
 
 	//update if needed
+	// a scene parser running on another thread needs the graphics lock to touch the gpu
+	struct ParserGlLock {
+		bool locked = false;
+		~ParserGlLock() { if (locked) rendGlMutex.unlock(); }
+		void lock() {
+			if (rend_parse_on_helper()) {
+				if (!rend_lock_gl_from_parser())
+					throw FlycastException("parse cancelled");
+				locked = true;
+			}
+		}
+	} parserGlLock;
 	if (tf->NeedsUpdate())
 	{
+		parserGlLock.lock();
 		const GLuint oldTexture = tf->texID;
 		const bool oldTextureWasGpuPreloaded = tf->usingGpuPreloadedTexture;
 		if (!tf->Update())
@@ -575,6 +588,7 @@ BaseTextureCacheData *OpenGLRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 	}
 	else if (tf->IsCustomTextureAvailable())
 	{
+		parserGlLock.lock();
 		const GLuint oldTexture = tf->texID;
 		const bool oldTextureWasGpuPreloaded = tf->usingGpuPreloadedTexture;
 		if (tf->CheckCustomTexture() && !oldTextureWasGpuPreloaded

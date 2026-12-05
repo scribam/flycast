@@ -217,6 +217,12 @@ struct RawTrackFile : TrackFile
 	hostfs::File *file;
 	s32 offset;
 	u32 fmt;
+#ifdef __vita__
+	static constexpr u32 RA_SECTORS = 32;
+	std::vector<u8> ra;
+	u32 raFad = 0;
+	u32 raCount = 0;
+#endif
 
 	RawTrackFile(hostfs::File *file, u32 file_offs, u32 first_fad, u32 secfmt)
 	{
@@ -243,6 +249,25 @@ struct RawTrackFile : TrackFile
 			return false;
 		}
 
+#ifdef __vita__
+		// One seek + read per sector costs two system calls each on the Vita and a game that streams from
+		// the disc spends a third of the emulation thread in there. Read ahead a small window instead.
+		if (FAD < raFad || FAD >= raFad + raCount)
+		{
+			if (ra.empty())
+				ra.resize(RA_SECTORS * fmt);
+			file->seek(offset + FAD * fmt, SEEK_SET);
+			raCount = file->read(ra.data(), 1, RA_SECTORS * fmt) / fmt;
+			raFad = FAD;
+			if (raCount == 0)
+			{
+				WARN_LOG(GDROM, "Failed or truncated GD-Rom read");
+				return false;
+			}
+		}
+		memcpy(dst, &ra[(FAD - raFad) * fmt], fmt);
+		return true;
+#else
 		file->seek(offset + FAD * fmt, SEEK_SET);
 		if (file->read(dst, 1, fmt) != fmt)
 		{
@@ -250,6 +275,7 @@ struct RawTrackFile : TrackFile
 			return false;
 		}
 		return true;
+#endif
 	}
 
 	~RawTrackFile() override

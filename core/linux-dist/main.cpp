@@ -346,6 +346,19 @@ int main(int argc, char* argv[])
 		launch_argv[1] = strstr(boot_params, "&param=") + 7;
 		is_standalone = true;
 	}
+	// Test mode: boot a game directly if ux0:data/flycast/autostart.txt exists (one line: path of the game)
+	static char autostartPath[512];
+	if (argc == 0) {
+		FILE *af = fopen("ux0:data/flycast/autostart.txt", "r");
+		if (af != nullptr) {
+			if (fgets(autostartPath, sizeof(autostartPath), af) != nullptr) {
+				size_t l = strlen(autostartPath);
+				while (l > 0 && (autostartPath[l - 1] == 10 || autostartPath[l - 1] == 13)) autostartPath[--l] = 0;
+				if (l > 0) { argc = 2; launch_argv[1] = autostartPath; }
+			}
+			fclose(af);
+		}
+	}
 	argv = launch_argv;
 
 	scePowerSetArmClockFrequency(444);
@@ -356,7 +369,18 @@ int main(int argc, char* argv[])
 	vglUseTripleBuffering(GL_FALSE);
 	vglSetParamBufferSize(8_MB);	// 6 MB filled up in heavy scenes and forced partial renders
 	vglUseCachedMem(GL_TRUE);
-	vglInitWithCustomThreshold(0, 960, 544, 256_MB, 0, 0, 0, SCE_GXM_MULTISAMPLE_4X);
+	// Anti-aliasing has to be chosen before the config is loaded: read rend.VitaMSAA straight from emu.cfg (default off)
+	SceGxmMultisampleMode msaa = SCE_GXM_MULTISAMPLE_NONE;
+	if (FILE *cf = fopen("ux0:data/flycast/emu.cfg", "r"))
+	{
+		char line[256];
+		int v;
+		while (fgets(line, sizeof(line), cf) != nullptr)
+			if (sscanf(line, "rend.VitaMSAA = %d", &v) == 1)
+				msaa = v >= 4 ? SCE_GXM_MULTISAMPLE_4X : v >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE;
+		fclose(cf);
+	}
+	vglInitWithCustomThreshold(0, 960, 544, 256_MB, 0, 0, 0, msaa);
 #endif
 
 #if defined(USE_SDL)

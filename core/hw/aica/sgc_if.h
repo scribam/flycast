@@ -5,6 +5,10 @@ namespace aica::sgc
 {
 
 void AICA_Sample();
+void AICA_SampleBlock(int count);
+void AICA_BlockJoin();
+bool AICA_OnMixThread();
+bool AICA_BlockStartAsync(int (*pre)(), void (*post)());
 
 void WriteChannelReg(u32 channel, u32 reg, int size);
 
