@@ -37,7 +37,11 @@ private:
 	u32 mpr_offset, mpr_bank;
 	u32 epr_offset, mpr_file_offset;
 	u16 mpr_record_index, mpr_first_file_index;
+#ifdef __vita__
+	u16 decrypted_buf[512];	// a whole DMA slice at a time
+#else
 	u16 decrypted_buf[16];
+#endif
 
 	u32 dma_offset, dma_limit;
 };

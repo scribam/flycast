@@ -332,7 +332,64 @@ static u16 decrypt(u16 cipherText, u32 address, const u8 key)
 	return ((b3<<13)|(b2<<9)|(b1<<5)|b0)^xor_table[key&0xf];
 }
 
+#ifdef __vita__
+// The cipher is a bit permutation of the text, xor'ed with a bit permutation of the low 16 address bits,
+// then four s-boxes. Each of the three stages only depends on a 16-bit value: use lookup tables.
+// A game that streams from the cart decrypts megabytes per second.
+static u16 *fastTables;
+static int fastKey = -1;
+static int fastKeyFailed = -1;
+
+static void buildFastTables(u8 key)
+{
+	if (fastTables == nullptr)
+		fastTables = (u16 *)malloc(3 * 65536 * sizeof(u16));
+	fastKey = -1;
+	if (fastTables == nullptr)
+		return;
+	u16 *tabText = fastTables, *tabAddr = fastTables + 65536, *tabSbox = fastTables + 2 * 65536;
+	const u8* pbox = permutation_table[key>>6];
+	const sbox_set* ss = &sboxes_table[(key>>4)&3];
+	const u8 text_swap_vec[] = {
+			pbox[15],pbox[14],pbox[13],pbox[12],pbox[11],pbox[10],pbox[9],pbox[8],
+			pbox[7],pbox[6],pbox[5],pbox[4],pbox[3],pbox[2],pbox[1],pbox[0] };
+	const u8 addr_swap_vec[] = { 13,5,2, 14,10,9,4, 15,11,6,1, 12,8,7,3,0 };
+	for (u32 i = 0; i < 65536; i++)
+	{
+		tabText[i] = bitswap16((u16)i, text_swap_vec);
+		tabAddr[i] = bitswap16((u16)i, addr_swap_vec);
+		u8 b0 = ss->S0[i & 0x1f];
+		u8 b1 = ss->S1[(i >> 5) & 0xf];
+		u8 b2 = ss->S2[(i >> 9) & 0xf];
+		u8 b3 = ss->S3[i >> 13];
+		tabSbox[i] = ((b3 << 13) | (b2 << 9) | (b1 << 5) | b0) ^ xor_table[key & 0xf];
+	}
+	// only trust the tables if they give the reference result
+	u32 seed = 12345;
+	for (int i = 0; i < 20000; i++)
+	{
+		seed = seed * 1664525 + 1013904223;
+		const u16 text = seed >> 16;
+		seed = seed * 1664525 + 1013904223;
+		const u32 addr = seed >> 8;
+		if (tabSbox[tabText[text] ^ tabAddr[(u16)addr]] != decrypt(text, addr, key))
+		{
+			WARN_LOG(NAOMI, "AWCartridge: fast decryption tables disabled (mismatch)");
+			fastKeyFailed = key;
+			return;
+		}
+	}
+	fastKey = key;
+}
+#endif
+
 u16 AWCartridge::decrypt16(u32 address) {
+#ifdef __vita__
+	if (fastKey != (int)(u8)rombd_key && fastKeyFailed != (int)(u8)rombd_key)
+		buildFastTables((u8)rombd_key);
+	if (fastKey == (int)(u8)rombd_key)
+		return fastTables[2 * 65536 + (fastTables[((u16 *)RomPtr)[address % (RomSize / 2)]] ^ fastTables[65536 + (u16)address])];
+#endif
 	return decrypt(((u16 *)RomPtr)[address % (RomSize / 2)], address, rombd_key);
 }
 
@@ -391,8 +448,27 @@ void AWCartridge::recalc_dma_offset(int mode)
 
 void *AWCartridge::GetDmaPtr(u32 &size)
 {
-	size = std::min(std::min(size, 32u), dma_limit - dma_offset);
+	size = std::min(std::min(size, (u32)sizeof(decrypted_buf)), dma_limit - dma_offset);
 	u32 offset = dma_offset / 2;
+#ifdef __vita__
+	if (fastKey != (int)(u8)rombd_key && fastKeyFailed != (int)(u8)rombd_key)
+		buildFastTables((u8)rombd_key);
+	if (fastKey == (int)(u8)rombd_key)
+	{
+		// same as decrypt16() without a division per word (the Vita cpu has no divide instruction)
+		const u16 *rom = (const u16 *)RomPtr;
+		const u32 romWords = RomSize / 2;
+		const u16 *tabText = fastTables, *tabAddr = fastTables + 65536, *tabSbox = fastTables + 2 * 65536;
+		u32 idx = offset % romWords;
+		for (u32 i = 0; i < size / 2; i++)
+		{
+			decrypted_buf[i] = tabSbox[tabText[rom[idx]] ^ tabAddr[(u16)(offset + i)]];
+			if (++idx == romWords)
+				idx = 0;
+		}
+		return decrypted_buf;
+	}
+#endif
 	for (u32 i = 0; i < size / 2; i++)
 		decrypted_buf[i] = decrypt16(offset + i);
 
