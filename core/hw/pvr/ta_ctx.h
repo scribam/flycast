@@ -21,6 +21,7 @@ struct Vertex
 
 	float u,v;
 
+#ifndef __vita__
 	// Two volumes format
 	u8 col1[4];
 	u8 spc1[4];
@@ -29,7 +30,19 @@ struct Vertex
 
 	// Naomi2 normal
 	float nx,ny,nz;
+#else
+	// PS Vita: its renderer uses neither the second volume nor the Naomi 2 normals. Without them a vertex
+	// is 28 bytes instead of 60, and every vertex is written by the parser, then copied to the gpu.
+	// The names stay as shared scratch storage so the code that fills them still builds.
+	static inline u8 col1[4];
+	static inline u8 spc1[4];
+	static inline float u1, v1;
+	static inline float nx, ny, nz;
+#endif
 };
+#ifdef __vita__
+static_assert(sizeof(Vertex) == 28, "Vertex must be 28 bytes on the Vita");
+#endif
 
 struct PolyParam
 {
@@ -395,6 +408,8 @@ void SetCurrentTARC(u32 addr);
 bool QueueRender(TA_context* ctx);
 TA_context* DequeueRender();
 void FinishRender(TA_context* ctx);
+void ReleaseRenderSlot(TA_context* ctx);
+void RecycleRenderContext(TA_context* ctx);
 
 //must be moved to proper header
 void FillBGP(TA_context* ctx);

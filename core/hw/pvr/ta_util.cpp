@@ -458,7 +458,7 @@ void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, boo
 // Create the vertex index, eliminating invalid vertices and merging strips when possible.
 // Use degenerate triangles to link strips.
 //
-void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
+static void makeIndexRef(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
 {
 	if (first >= (int)polys.size())
 		return;
@@ -546,4 +546,152 @@ void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, re
 		}
 	}
 }
+
+#ifdef __vita__
+// Same test as is_vertex_inf() on the bit patterns: no float compare, no branch per component.
+static inline bool is_vertex_inf_bits(const Vertex& vtx)
+{
+	u32 x, y, z;
+	memcpy(&x, &vtx.x, 4);
+	memcpy(&y, &vtx.y, 4);
+	memcpy(&z, &vtx.z, 4);
+	// NaN or |v| > 1e25f  <=>  (bits & 0x7fffffff) > bits(1e25f)
+	// NaN or z > 3.4e37f  <=>  NaN, or positive with bits > bits(3.4e37f)
+	return ((x & 0x7fffffff) > 0x69045951u) | ((y & 0x7fffffff) > 0x69045951u)
+			| ((z & 0x7fffffff) > 0x7f800000u) | ((s32)z > (s32)0x7dcca14bu);
+}
+
+unsigned diag_index_mismatch;
+
+// makeIndexRef() writing through a raw pointer instead of one push_back per index.
+static void makeIndexFast(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
+{
+	if (first >= (int)polys.size())
+		return;
+	size_t n = ctx.idx.size();
+	PolyParam *last_poly = nullptr;
+	const PolyParam *end_poly = polys.data() + end;
+	bool cullingReversed = false;
+	const Vertex * const verts = ctx.verts.data();
+	for (PolyParam *poly = &polys[first]; poly != end_poly; poly++)
+	{
+		// at most 2 link indices, then 2 per vertex plus 1 link per vertex
+		const size_t need = n + (size_t)poly->count * 3 + 4;
+		if (need > ctx.idx.size())
+			ctx.idx.resize(std::max(need, ctx.idx.size() * 2));
+		u32 * const idx = ctx.idx.data();
+
+		int first_index;
+		bool dupe_next_vtx = false;
+		if (merge
+				&& last_poly != nullptr
+				&& last_poly->count != 0
+				&& poly->equivalentIgnoreCullingDirection(*last_poly))
+		{
+			const u32 last_vtx = idx[last_poly->first + last_poly->count - 1];
+			idx[n++] = last_vtx;
+			if (poly->isp.CullMode < 2 || poly->isp.CullMode == last_poly->isp.CullMode)
+			{
+				if (cullingReversed)
+					idx[n++] = last_vtx;
+				cullingReversed = false;
+			}
+			else
+			{
+				if (!cullingReversed)
+					idx[n++] = last_vtx;
+				cullingReversed = true;
+			}
+			dupe_next_vtx = true;
+			first_index = last_poly->first;
+		}
+		else
+		{
+			last_poly = poly;
+			first_index = n;
+			cullingReversed = false;
+		}
+		int last_good_vtx = -1;
+		const bool naomi2 = poly->isNaomi2();
+		for (u32 i = 0; i < poly->count; i++)
+		{
+			if (!naomi2 && is_vertex_inf_bits(verts[poly->first + i]))
+			{
+				while (i < poly->count - 1)
+				{
+					if (!is_vertex_inf_bits(verts[poly->first + i + 1]))
+					{
+						// repeat last and next vertices to link strips
+						if (last_good_vtx >= 0)
+						{
+							verify(!dupe_next_vtx);
+							idx[n++] = last_good_vtx;
+							dupe_next_vtx = true;
+						}
+						break;
+					}
+					i++;
+				}
+			}
+			else
+			{
+				last_good_vtx = poly->first + i;
+				if (dupe_next_vtx)
+				{
+					idx[n++] = last_good_vtx;
+					dupe_next_vtx = false;
+				}
+				const u32 count = n - first_index;
+				if (((i ^ count) & 1) ^ cullingReversed)
+					idx[n++] = last_good_vtx;
+				idx[n++] = last_good_vtx;
+			}
+		}
+		if (last_poly == poly)
+		{
+			poly->first = first_index;
+			poly->count = n - first_index;
+		}
+		else
+		{
+			last_poly->count = n - last_poly->first;
+			poly->count = 0;
+		}
+	}
+	ctx.idx.resize(n);
+}
+
+void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
+{
+	if (!config::CheckFastIndex)
+	{
+		makeIndexFast(polys, first, end, merge, ctx);
+		return;
+	}
+	// identity guard: run both and compare everything they write
+	if (first >= (int)polys.size())
+		return;
+	const std::vector<PolyParam> polysBefore(polys.begin() + first, polys.begin() + end);
+	const size_t idxBefore = ctx.idx.size();
+	makeIndexRef(polys, first, end, merge, ctx);
+	const std::vector<u32> idxRef(ctx.idx.begin() + idxBefore, ctx.idx.end());
+	std::vector<std::pair<u32, u32>> polysRef;
+	for (int i = first; i < end; i++)
+		polysRef.emplace_back(polys[i].first, polys[i].count);
+	std::copy(polysBefore.begin(), polysBefore.end(), polys.begin() + first);
+	ctx.idx.resize(idxBefore);
+	makeIndexFast(polys, first, end, merge, ctx);
+	bool same = ctx.idx.size() - idxBefore == idxRef.size()
+			&& memcmp(ctx.idx.data() + idxBefore, idxRef.data(), idxRef.size() * sizeof(u32)) == 0;
+	for (int i = first; same && i < end; i++)
+		same = polys[i].first == polysRef[i - first].first && polys[i].count == polysRef[i - first].second;
+	if (!same)
+		diag_index_mismatch++;
+}
+#else
+void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
+{
+	makeIndexRef(polys, first, end, merge, ctx);
+}
+#endif
 

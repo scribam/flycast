@@ -1,3 +1,4 @@
+#include <atomic>
 #include "Renderer_if.h"
 #include "spg.h"
 #include "rend/CustomTexture.h"
@@ -42,6 +43,122 @@ static bool pend_rend;
 static bool rendererEnabled = true;
 
 static bool presented;
+// Vita: the emulation thread only has to wait for the part of Process() that reads emulated memory
+// (TA commands and textures). The sorting/indexing that follows works on private data.
+static std::atomic<bool> sceneReleasePending;
+void rend_scene_parsed()
+{
+	if (config::EarlySceneRelease && sceneReleasePending.exchange(false))
+		renderEnd.Set();
+}
+
+// Pipelined rendering: the scene of the next frame is parsed on a helper thread while the render thread
+// draws the current one.
+std::recursive_mutex rendGlMutex;
+// breadcrumbs for the first pipelined frames (rend.PipelineRender only)
+static std::atomic<int> pipeCrumbs;
+#define PIPE_CRUMB(...) do { if (pipeCrumbs.load() < 400) { pipeCrumbs++; NOTICE_LOG(RENDERER, "PIPE " __VA_ARGS__); } } while (0)
+static bool glHeld;								// render thread only
+static cResetEvent parseKick, parseDone;
+static TA_context *parseCtx;					// context given to the helper
+static TA_context *pipelinedCtx;				// context whose parse belongs to the helper
+static std::atomic<bool> helperActive, helperAbort, parseFailed;
+static bool helperStarted;
+
+bool rend_parse_on_helper() {
+	return helperActive.load(std::memory_order_acquire);
+}
+
+static void glAcquire()
+{
+	if (!glHeld && config::PipelineRender) {
+		rendGlMutex.lock();
+		glHeld = true;
+	}
+}
+
+static void glRelease()
+{
+	if (glHeld) {
+		glHeld = false;
+		rendGlMutex.unlock();
+	}
+}
+
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
+
+struct ParseAborted {};
+
+bool rend_lock_gl_from_parser()
+{
+	while (!rendGlMutex.try_lock())
+	{
+		if (helperAbort.load(std::memory_order_acquire))
+			return false;
+		sceKernelDelayThread(50);
+	}
+	return true;
+}
+
+static void helperParse(TA_context *ctx);
+
+static void *parseHelperMain(void *)
+{
+	for (;;)
+	{
+		parseKick.Wait();
+		TA_context *ctx = parseCtx;
+		if (ctx == nullptr || !helperActive)
+			continue;
+		PIPE_CRUMB("H parse begin %p", ctx);
+		try {
+			helperParse(ctx);
+		} catch (...) {
+			parseFailed = true;
+			PIPE_CRUMB("H parse exception");
+		}
+		PIPE_CRUMB("H parse end");
+		helperActive.store(false, std::memory_order_release);
+		parseDone.Set();
+	}
+	return nullptr;
+}
+
+static bool startParseHelper()
+{
+	if (!helperStarted)
+	{
+		// a pthread, not a bare kernel thread: the events it waits on are pthread objects
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 0x100000);
+		pthread_t th;
+		if (pthread_create(&th, &attr, parseHelperMain, nullptr) == 0)
+			helperStarted = true;
+		pthread_attr_destroy(&attr);
+	}
+	return helperStarted;
+}
+
+// Wait for the helper to be idle. Called before anything that invalidates the context it works on.
+static void joinParseHelper()
+{
+	if (!helperStarted)
+		return;
+	PIPE_CRUMB("join helper (active %d)", (int)helperActive.load());
+	helperAbort = true;
+	while (helperActive.load(std::memory_order_acquire))
+		sceKernelDelayThread(100);
+	helperAbort = false;
+	pipelinedCtx = nullptr;
+	parseDone.Reset();
+}
+#else
+bool rend_lock_gl_from_parser() { return true; }
+static void joinParseHelper() {}
+#endif
 static u32 fbAddrHistory[2] { 1, 1 };
 
 class PvrMessageQueue
@@ -128,6 +245,7 @@ public:
 
 	bool waitAndExecute(int timeoutMs = -1)
 	{
+		glAcquire();
 		return execute(dequeue(timeoutMs));
 	}
 
@@ -168,10 +286,15 @@ private:
 				dequeueEvent.Set();
 				break;
 			}
+			glRelease();
 			if (timeoutMs == -1)
 				enqueueEvent.Wait();
 			else if (!enqueueEvent.Wait(timeoutMs))
+			{
+				glAcquire();
 				break;
+			}
+			glAcquire();
 		}
 		return msg;
 	}
@@ -212,6 +335,13 @@ private:
 		taContext->rend.framebufferWidth = width;
 		taContext->rend.framebufferHeight = height;
 		bool renderToScreen = !taContext->rend.isRTT && !config::EmulateFramebuffer;
+#ifdef __vita__
+		if (taContext == pipelinedCtx)
+		{
+			renderPipelined(taContext);
+			return;
+		}
+#endif
 #ifdef LIBRETRO
 		if (renderToScreen)
 			retro_resize_renderer(taContext->rend.framebufferWidth, taContext->rend.framebufferHeight,
@@ -221,9 +351,11 @@ private:
 			FC_PROFILE_SCOPE_NAMED("Renderer::Process");
 			try {
 				unsigned t0 = diagNowUs();
+				sceneReleasePending = renderToScreen;
 				renderer->Process(taContext);
 				diag_us_process += diagNowUs() - t0; diag_frames++;
 			} catch (...) {
+				sceneReleasePending = false;
 				renderEnd.Set();
 				rend_allow_rollback();
 				FinishRender(taContext);
@@ -231,7 +363,7 @@ private:
 			}
 		}
 
-		if (renderToScreen)
+		if (renderToScreen && sceneReleasePending.exchange(false))
 			// If rendering to texture or in full framebuffer emulation, continue locking until the frame is rendered
 			renderEnd.Set();
 		rend_allow_rollback();
@@ -257,6 +389,60 @@ private:
 		//clear up & free data ..
 		FinishRender(taContext);
 	}
+
+#ifdef __vita__
+	// The helper thread has parsed (or is still parsing) this context
+	void renderPipelined(TA_context *taContext)
+	{
+		const bool renderToScreen = !taContext->rend.isRTT && !config::EmulateFramebuffer;
+		// let the helper take the graphics lock if it needs it to finish
+		PIPE_CRUMB("R wait parse %p", taContext);
+		glRelease();
+		parseDone.Wait();
+		glAcquire();
+		PIPE_CRUMB("R got parse, failed %d", (int)parseFailed.load());
+		pipelinedCtx = nullptr;
+		rend_allow_rollback();
+		if (parseFailed.exchange(false))
+		{
+			WARN_LOG(PVR, "Scene parsing failed: frame dropped");
+			if (!renderToScreen)
+				renderEnd.Set();
+			FinishRender(taContext);
+			return;
+		}
+		// From here the emulation may queue the next frame and the helper may parse it while we draw
+		const bool slotReleased = renderToScreen;
+		if (slotReleased)
+			ReleaseRenderSlot(taContext);
+		try {
+			PIPE_CRUMB("R finish");
+			renderer->ProcessFinish(taContext);
+			unsigned t0 = diagNowUs();
+			PIPE_CRUMB("R render");
+			renderer->Render();
+			diag_us_render += diagNowUs() - t0;
+			PIPE_CRUMB("R rendered");
+		} catch (...) {
+			if (!renderToScreen)
+				renderEnd.Set();
+			if (slotReleased)
+				RecycleRenderContext(taContext);
+			else
+				FinishRender(taContext);
+			throw;
+		}
+		if (!renderToScreen)
+			renderEnd.Set();
+		else if (config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1)
+			present();
+		PIPE_CRUMB("R presented");
+		if (slotReleased)
+			RecycleRenderContext(taContext);
+		else
+			FinishRender(taContext);
+	}
+#endif
 
 	void renderFramebuffer(const FramebufferInfo& config)
 	{
@@ -293,6 +479,31 @@ private:
 };
 
 static PvrMessageQueue pvrQueue;
+
+#ifdef __vita__
+static void helperParse(TA_context *ctx)
+{
+	// same preparation as PvrMessageQueue::render()
+	setTileClipping(ctx->rend);
+	int width, height;
+	getScaledFramebufferSize(ctx->rend, width, height);
+	ctx->rend.framebufferWidth = width;
+	ctx->rend.framebufferHeight = height;
+	const bool renderToScreen = !ctx->rend.isRTT && !config::EmulateFramebuffer;
+	unsigned t0 = diagNowUs();
+	try {
+		renderer->ProcessParse(ctx);
+	} catch (...) {
+		diag_us_process += diagNowUs() - t0; diag_frames++;
+		if (renderToScreen && sceneReleasePending.exchange(false))
+			renderEnd.Set();
+		throw;
+	}
+	diag_us_process += diagNowUs() - t0; diag_frames++;
+	if (renderToScreen && sceneReleasePending.exchange(false))
+		renderEnd.Set();
+}
+#endif
 
 bool rend_single_frame(const bool& enabled)
 {
@@ -494,6 +705,7 @@ void rend_term_renderer()
 	// also leave the producer side wedged, which manifests as audio/video
 	// drift after a renderer switch.
 	rend_cancel_emu_wait();
+	joinParseHelper();
 
 	if (renderer != nullptr)
 	{
@@ -558,6 +770,7 @@ void Renderer::processGpuCleanupOperations()
 
 void rend_reset()
 {
+	joinParseHelper();
 	FinishRender(DequeueRender());
 	render_called = false;
 	pend_rend = false;
@@ -570,9 +783,11 @@ void rend_reset()
 	swapIntervalDetector.reset();
 }
 
+unsigned diag_game_frames, diag_game_rtt;
 void rend_start_render()
 {
 	render_called = true;
+	diag_game_frames++;
 	pend_rend = false;
 
 	TA_context *ctx = nullptr;
@@ -607,6 +822,7 @@ void rend_start_render()
 	FillBGP(ctx);
 
 	ctx->rend.isRTT = (FB_W_SOF1 & 0x1000000) != 0;
+	if (ctx->rend.isRTT) diag_game_rtt++;
 	ctx->rend.fb_W_SOF1 = FB_W_SOF1;
 	ctx->rend.fb_W_CTRL.full = FB_W_CTRL.full;
 
@@ -645,6 +861,20 @@ void rend_start_render()
 	{
 		palette_update();
 		pend_rend = true;
+#ifdef __vita__
+		if (config::PipelineRender && config::ThreadedRendering && renderer != nullptr && renderer->canSplitProcess()
+				&& startParseHelper())
+		{
+			parseFailed = false;
+			parseDone.Reset();
+			sceneReleasePending = !ctx->rend.isRTT && !config::EmulateFramebuffer;
+			PIPE_CRUMB("E kick %p rtt %d", ctx, (int)ctx->rend.isRTT);
+			parseCtx = ctx;
+			pipelinedCtx = ctx;
+			helperActive.store(true, std::memory_order_release);
+			parseKick.Set();
+		}
+#endif
 		pvrQueue.enqueue(PvrMessageQueue::Render);
 		if (!config::DelayFrameSwapping && !ctx->rend.isRTT && !config::EmulateFramebuffer)
 			pvrQueue.enqueue(PvrMessageQueue::Present);
@@ -665,7 +895,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_RENDER_DONE_isp);
 		asic_RaiseInterrupt(holly_RENDER_DONE_vd);
 	}
-	if (pend_rend && config::ThreadedRendering) {
+	if (pend_rend && config::ThreadedRendering && !config::NoRenderWait) {
 		unsigned t0 = diagNowUs();
 		renderEnd.Wait();
 		diag_us_wait += diagNowUs() - t0;

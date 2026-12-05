@@ -512,6 +512,11 @@ struct OpenGLRenderer : Renderer
 	void Term() override;
 
 	void Process(TA_context* ctx) override;
+#ifdef __vita__
+	bool canSplitProcess() const override { return true; }
+	void ProcessParse(TA_context *ctx) override;
+	void ProcessFinish(TA_context *ctx) override;
+#endif
 
 	bool Render() override;
 

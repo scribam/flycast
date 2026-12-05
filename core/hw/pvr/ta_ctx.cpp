@@ -46,6 +46,7 @@ void SetCurrentTARC(u32 addr)
 static TA_context* rqueue;
 static cResetEvent frame_finished;
 
+unsigned diag_frames_dropped;
 bool QueueRender(TA_context* ctx)
 {
 	verify(ctx != 0);
@@ -69,6 +70,7 @@ bool QueueRender(TA_context* ctx)
 		tactx_Recycle(ctx);
 		if (rend_is_enabled())
 			fskip++;
+		diag_frames_dropped++;
 		return false;
 	}
 	// disable net rollbacks until the render thread has processed the frame
@@ -87,6 +89,20 @@ TA_context* DequeueRender()
 		FrameCount++;
 
 	return rqueue;
+}
+
+// The render thread starts drawing this context: the next one may be queued (and parsed on another
+// thread) from now on. The context itself is recycled later with tactx_Recycle().
+void ReleaseRenderSlot(TA_context* ctx)
+{
+	verify(rqueue == ctx);
+	rqueue = nullptr;
+	frame_finished.Set();
+}
+
+void RecycleRenderContext(TA_context* ctx)
+{
+	tactx_Recycle(ctx);
 }
 
 void FinishRender(TA_context* ctx)

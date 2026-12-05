@@ -72,6 +72,11 @@ struct Renderer
 	virtual void Term() = 0;
 
 	virtual void Process(TA_context *ctx) = 0;
+	// Process() in two halves, for renderers that can parse the scene on another thread:
+	// ProcessParse() makes no graphics call unless it holds rendGlMutex, ProcessFinish() runs on the render thread.
+	virtual bool canSplitProcess() const { return false; }
+	virtual void ProcessParse(TA_context *ctx) { Process(ctx); }
+	virtual void ProcessFinish(TA_context *ctx) {}
 	virtual bool Render() = 0;
 	virtual void RenderFramebuffer(const FramebufferInfo& info) = 0;
 	virtual bool RenderLastFrame() { return false; }
@@ -132,3 +137,11 @@ public:
 	RendererException(const std::string& reason) : FlycastException(reason) {}
 	RendererException(const char *reason) : FlycastException(reason) {}
 };
+
+#include <mutex>
+// Owned by the render thread whenever it is not waiting. A scene parser running on another thread takes it
+// (rend_lock_gl_from_parser) for the rare graphics calls it needs: texture uploads, texture cache cleanup.
+extern std::recursive_mutex rendGlMutex;
+bool rend_parse_on_helper();
+// Returns false if the parse has been cancelled
+bool rend_lock_gl_from_parser();

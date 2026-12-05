@@ -364,6 +364,10 @@ case num : {\
 		do
 		{
 			verify(data->pcw.ParaType == ParamType_Vertex_Parameter);
+#ifdef __vita__
+			// the list was written by the emulation thread on another core: ask for it ahead of time
+			__builtin_prefetch((const u8 *)data + 256);
+#endif
 			ta_handle_poly<poly_type,0>(data, 0);
 			if (data->pcw.EndOfStrip)
 				goto strip_end;
@@ -1206,6 +1210,8 @@ private:
 static void getRegionTileClipping(u32& xmin, u32& xmax, u32& ymin, u32& ymax);
 static void getRegionSettings(int passNumber, RenderPass& pass);
 
+unsigned diag_us_trsort, diag_n_tr;
+static inline unsigned diagTaNowUs2() { return (unsigned)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart)
 {
 	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
@@ -1219,6 +1225,28 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 		fix_texture_bleeding(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, ctx);
 		fix_texture_bleeding(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
 	}
+#ifdef __vita__
+	if (config::SortOpaque && pass.op_count > previousPass.op_count + 2)
+	{
+		// Opaque polygons are depth tested, so their order only matters for coplanar ones. Grouping them by
+		// material lets makeIndex() merge them: fewer state changes and draw calls. The background plane
+		// (first polygon of the first pass) stays where it is.
+		PolyParam *begin = &ctx.global_param_op[previousPass.op_count == 0 ? 1 : previousPass.op_count];
+		PolyParam *end = ctx.global_param_op.data() + pass.op_count;
+		bool sortable = true;
+		for (const PolyParam *pp = begin; pp != end && sortable; pp++)
+			sortable = pp->isp.ZWriteDis == 0 && (pp->isp.DepthMode == 4 || pp->isp.DepthMode == 6);
+		if (sortable)
+			std::stable_sort(begin, end, [](const PolyParam& a, const PolyParam& b) {
+				if (a.texture != b.texture) return a.texture < b.texture;
+				if (a.tsp.full != b.tsp.full) return a.tsp.full < b.tsp.full;
+				if (a.tcw.full != b.tcw.full) return a.tcw.full < b.tcw.full;
+				if (a.pcw.full != b.pcw.full) return a.pcw.full < b.pcw.full;
+				if (a.isp.full != b.isp.full) return a.isp.full < b.isp.full;
+				return a.tileclip < b.tileclip;
+			});
+	}
+#endif
 	if (primRestart)
 	{
 		makePrimRestartIndex(ctx.global_param_op, previousPass.op_count, pass.op_count, true, ctx);
@@ -1230,6 +1258,9 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 		makeIndex(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, true, ctx);
 	}
 	pass.sorted_tr_count = previousPass.sorted_tr_count;
+	const unsigned diagSortT0 = diagTaNowUs2();
+	struct DiagSort { unsigned t0; ~DiagSort() { diag_us_trsort += diagTaNowUs2() - t0; } } diagSort { diagSortT0 };
+	diag_n_tr += pass.tr_count - previousPass.tr_count;
 	if (pass.autosort && !perPixel)
 	{
 		if (config::PerStripSorting)
@@ -1319,6 +1350,7 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 			render_pass.mvo_tr_count = vd_rc.global_param_mvo_tr.size();
 
 			unsigned diagT1 = diagTaNowUs();
+			if (childCtx->nextContext == nullptr) { extern void rend_scene_parsed(); rend_scene_parsed(); }
 			parseRenderPass(render_pass, previousPass, vd_rc, primRestart);
 			diag_us_pass += diagTaNowUs() - diagT1;
 			previousPass = render_pass;
