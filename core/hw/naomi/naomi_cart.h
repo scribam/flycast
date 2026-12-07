@@ -71,10 +71,16 @@ public:
 	virtual void SetKeyData(u8 *key_data) { }
 	virtual bool GetBootId(RomBootID *bootId) = 0;
 	u32 getSize() const { return RomSize; }
+#ifdef __vita__
+	virtual bool isStreamedCart() const { return false; }
+#endif
 
 	const Game *game = nullptr;
 
 protected:
+#ifdef __vita__
+	Cartridge() : RomPtr(nullptr), RomSize(0) {}	// for a ROM read from a file on demand
+#endif
 	u8* RomPtr;
 	u32 RomSize;
 };

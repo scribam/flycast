@@ -271,6 +271,15 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 			}
 			break;
 		case AW:
+#ifdef __vita__
+			if (game->size > 0x0A000000)
+			{
+				AWCartridge *awcart = new AWCartridge(game->size, true);
+				CurrentCartridge = awcart;
+				awcart->streamOpen(game);
+				break;
+			}
+#endif
 			CurrentCartridge = new AWCartridge(game->size);
 			break;
 		case GD:
@@ -350,6 +359,13 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 				switch (game->blobs[romid].blob_type)
 				{
 					case Normal:
+#ifdef __vita__
+						if (CurrentCartridge->isStreamedCart())
+						{
+							((AWCartridge *)CurrentCartridge)->streamBlob(file.get(), game->blobs[romid].offset, len);
+							break;
+						}
+#endif
 						{
 							u8 *dst = (u8 *)CurrentCartridge->GetPtr(game->blobs[romid].offset, len);
 							if (dst == nullptr)
@@ -832,7 +848,7 @@ void* Cartridge::GetPtr(u32 offset, u32& size)
 {
 	offset &= 0x1fffffff;
 
-	if (offset >= RomSize || offset + size > RomSize)
+	if (RomPtr == nullptr || offset >= RomSize || offset + size > RomSize)
 	{
 		WARN_LOG(NAOMI, "Invalid naomi cart: offset %x size %x rom size %x", offset, size, RomSize);
 		size = 0;
