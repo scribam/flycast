@@ -283,10 +283,10 @@ constexpr size_t operator""_GB(unsigned long long  x)
 constexpr u32 RAM_SIZE_MAX = 32_MB;
 constexpr u32 VRAM_SIZE_MAX = 16_MB;
 constexpr u32 ARAM_SIZE_MAX = 8_MB;
-#else // Vita does not target Atomiswave/Naomi
-constexpr u32 RAM_SIZE_MAX = 16_MB;
-constexpr u32 VRAM_SIZE_MAX = 8_MB;
-constexpr u32 ARAM_SIZE_MAX = 2_MB;
+#else // Vita: Naomi sizes, Naomi 2 and System SP are left out
+constexpr u32 RAM_SIZE_MAX = 32_MB;
+constexpr u32 VRAM_SIZE_MAX = 16_MB;
+constexpr u32 ARAM_SIZE_MAX = 8_MB;
 #endif
 
 constexpr unsigned operator""_sh4ms(unsigned long long t) {
