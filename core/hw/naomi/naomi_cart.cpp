@@ -47,6 +47,11 @@
 #include "hopper.h"
 #include "midiffb.h"
 #include "oslib/i18n.h"
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+static bool vitaCanStream(const Game *game);
+#endif
 
 using namespace i18n;
 
@@ -256,6 +261,13 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 			CurrentCartridge = new M1Cartridge(game->size);
 			break;
 		case M2:
+#ifdef __vita__
+			if (game->size > 0x05000000 && vitaCanStream(game))
+			{
+				CurrentCartridge = new M2Cartridge(game, game->size);
+				break;
+			}
+#endif
 			CurrentCartridge = new M2Cartridge(game->size);
 			break;
 		case M4:
@@ -272,11 +284,9 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 			break;
 		case AW:
 #ifdef __vita__
-			if (game->size > 0x0A000000)
+			if (game->size > 0x05000000 && vitaCanStream(game))
 			{
-				AWCartridge *awcart = new AWCartridge(game->size, true);
-				CurrentCartridge = awcart;
-				awcart->streamOpen(game);
+				CurrentCartridge = new AWCartridge(game, game->size);
 				break;
 			}
 #endif
@@ -362,7 +372,7 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 #ifdef __vita__
 						if (CurrentCartridge->isStreamedCart())
 						{
-							((AWCartridge *)CurrentCartridge)->streamBlob(file.get(), game->blobs[romid].offset, len);
+							CurrentCartridge->streamBlob(file.get(), game->blobs[romid].offset, len);
 							break;
 						}
 #endif
@@ -449,6 +459,10 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 			config::Rotate90.override(true);
 
 		std::vector<u8> gdromDigest;
+#ifdef __vita__
+		if (CurrentCartridge->isStreamedCart())
+			CurrentCartridge->streamFinish();
+#endif
 		CurrentCartridge->Init(progress, config::GGPOEnable ? &gdromDigest : nullptr);
 
 		if (config::GGPOEnable)
@@ -803,6 +817,170 @@ int naomi_cart_GetPlatform(const char *path)
 	}
 }
 
+#ifdef __vita__
+// Streaming only handles ROM pieces copied as they are
+static bool vitaCanStream(const Game *game)
+{
+	for (int i = 0; game->blobs[i].filename != nullptr; i++)
+		if (game->blobs[i].blob_type == InterleavedWord || game->blobs[i].blob_type == Copy)
+			return false;
+	return true;
+}
+
+RomStream::RomStream(const Game *game, u32 romSize) : romSize(romSize)
+{
+	std::string dir = get_writable_data_path("awcache");
+	sceIoMkdir(dir.c_str(), 0777);
+	path = dir + "/" + game->name + ".rom";
+	key = game->name;
+	u32 fileOffset = 0;
+	for (int i = 0; game->blobs[i].filename != nullptr; i++)
+	{
+		const auto& b = game->blobs[i];
+		if (b.blob_type != Normal)
+			continue;
+		blobs.push_back({ b.offset, b.length, fileOffset });
+		fileOffset += b.length;
+		key += strprintf(" %08x:%08x:%08x", b.offset, b.length, b.crc);
+	}
+	// the cache is valid if its marker lists the same pieces and the file has the right size
+	std::string marker;
+	FILE *f = fopen((path + ".ok").c_str(), "rb");
+	if (f != nullptr)
+	{
+		char buf[1024];
+		size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+		buf[n] = 0;
+		marker = buf;
+		fclose(f);
+	}
+	SceIoStat st{};
+	if (marker == key && sceIoGetstat(path.c_str(), &st) >= 0 && (u64)st.st_size == fileOffset)
+	{
+		fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+		valid = fd >= 0;
+	}
+	if (!valid)
+	{
+		sceIoRemove((path + ".ok").c_str());
+		fd = sceIoOpen(path.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+		if (fd < 0)
+			throw NaomiCartException("Cannot create the ROM cache file");
+		NOTICE_LOG(NAOMI, "Unpacking the ROM into %s (%u MB), only the first time", path.c_str(), fileOffset >> 20);
+	}
+	else
+		NOTICE_LOG(NAOMI, "ROM read from the cache file %s", path.c_str());
+}
+
+RomStream::~RomStream()
+{
+	if (fd >= 0)
+		sceIoClose(fd);
+	free(slots);
+}
+
+void RomStream::writeBlob(ArchiveFile *file, u32 romOffset, u32 len)
+{
+	if (valid)
+		return;
+	for (const auto& b : blobs)
+	{
+		if (b.romOffset != romOffset)
+			continue;
+		std::vector<u8> buf(1024 * 1024);
+		for (u32 done = 0; done < len; )
+		{
+			u32 chunk = std::min(len - done, (u32)buf.size());
+			u32 read = file->Read(buf.data(), chunk);
+			if (read == 0 || read > chunk)
+				throw NaomiCartException(strprintf("Cannot read the ROM file at offset %x", romOffset + done));
+			if (sceIoPwrite(fd, buf.data(), read, (SceOff)b.fileOffset + done) != (int)read)
+				throw NaomiCartException("Cannot write the ROM cache file (card full?)");
+			done += read;
+		}
+		return;
+	}
+}
+
+void RomStream::finish()
+{
+	if (!valid)
+	{
+		// unpacked: mark the cache as complete and read it from now on
+		sceIoClose(fd);
+		FILE *f = fopen((path + ".ok").c_str(), "wb");
+		if (f != nullptr)
+		{
+			fwrite(key.data(), 1, key.size(), f);
+			fclose(f);
+		}
+		fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+		if (fd < 0)
+			throw NaomiCartException("Cannot open the ROM cache file");
+		valid = true;
+	}
+	pageMap.assign((romSize + PAGE - 1) / PAGE, nullptr);
+	slotOwner.assign(SLOTS, ~0u);
+	if (slots == nullptr)
+		slots = (u8 *)malloc((size_t)SLOTS * PAGE);
+	if (slots == nullptr)
+		throw NaomiCartException("Memory allocation failed");
+}
+
+void RomStream::loadPage(u32 page)
+{
+	u32 slot = nextSlot++ % SLOTS;
+	if (slotOwner[slot] != ~0u)
+		pageMap[slotOwner[slot]] = nullptr;
+	u8 *dst = slots + slot * PAGE;
+	memset(dst, 0xff, PAGE);
+	const u32 start = page * PAGE;
+	const u32 end = start + PAGE;
+	for (const auto& b : blobs)
+	{
+		u32 s = std::max(start, b.romOffset);
+		u32 e = std::min(end, b.romOffset + b.len);
+		if (s < e)
+			sceIoPread(fd, dst + (s - start), e - s, (SceOff)b.fileOffset + (s - b.romOffset));
+	}
+	slotOwner[slot] = page;
+	pageMap[page] = dst;
+}
+
+u8 *RomStream::ptr(u32 offset, u32& size)
+{
+	const u32 page = offset / PAGE;
+	if (page >= pageMap.size())
+	{
+		size = 0;
+		return nullptr;
+	}
+	if (pageMap[page] == nullptr)
+		loadPage(page);
+	size = std::min(size, PAGE - offset % PAGE);
+	return pageMap[page] + offset % PAGE;
+}
+
+void RomStream::read(u32 offset, u32 size, void *dst)
+{
+	u8 *d = (u8 *)dst;
+	while (size > 0)
+	{
+		u32 chunk = size;
+		const u8 *src = ptr(offset, chunk);
+		if (src == nullptr)
+		{
+			memset(d, 0xff, size);
+			return;
+		}
+		memcpy(d, src, chunk);
+		d += chunk;
+		offset += chunk;
+		size -= chunk;
+	}
+}
+#endif
+
 Cartridge::Cartridge(u32 size)
 {
 	RomPtr = (u8 *)malloc(size);
@@ -815,6 +993,9 @@ Cartridge::Cartridge(u32 size)
 
 Cartridge::~Cartridge()
 {
+#ifdef __vita__
+	delete stream;
+#endif
 	if (RomPtr != NULL)
 		free(RomPtr);
 }
@@ -832,6 +1013,13 @@ bool Cartridge::Read(u32 offset, u32 size, void* dst)
 	}
 	else
 	{
+#ifdef __vita__
+		if (stream != nullptr)
+		{
+			stream->read(offset, size, dst);
+			return true;
+		}
+#endif
 		memcpy(dst, &RomPtr[offset], size);
 	}
 
@@ -848,6 +1036,19 @@ void* Cartridge::GetPtr(u32 offset, u32& size)
 {
 	offset &= 0x1fffffff;
 
+#ifdef __vita__
+	// streamed: the pointer is valid until the next access, size stops at the end of a page
+	if (stream != nullptr)
+	{
+		if (offset >= RomSize)
+		{
+			size = 0;
+			return nullptr;
+		}
+		size = std::min(size, RomSize - offset);
+		return stream->ptr(offset, size);
+	}
+#endif
 	if (RomPtr == nullptr || offset >= RomSize || offset + size > RomSize)
 	{
 		WARN_LOG(NAOMI, "Invalid naomi cart: offset %x size %x rom size %x", offset, size, RomSize);
@@ -1124,6 +1325,14 @@ u16 M2Cartridge::ReadCipheredData(u32 offset)
 		return naomi_cart_ram[base + 1] | (naomi_cart_ram[base] << 8);
 	}
 	verify(2 * offset + 1 < RomSize);
+#ifdef __vita__
+	if (stream != nullptr)
+	{
+		u8 b[2];
+		stream->read(2 * offset, 2, b);
+		return b[1] | (b[0] << 8);
+	}
+#endif
 	return RomPtr[2 * offset + 1] | (RomPtr[2 * offset] << 8);
 
 }
@@ -1133,11 +1342,26 @@ bool M2Cartridge::GetBootId(RomBootID *bootId)
 	if (RomSize < sizeof(RomBootID))
 		return false;
 	RomBootID *pBootId = (RomBootID *)RomPtr;
+#ifdef __vita__
+	RomBootID streamed[2];
+	if (stream != nullptr)
+	{
+		stream->read(0, sizeof(RomBootID), &streamed[0]);
+		if (RomSize >= 0x800000 + sizeof(RomBootID))
+			stream->read(0x800000, sizeof(RomBootID), &streamed[1]);
+		pBootId = &streamed[0];
+	}
+#endif
 	if ((pBootId->gameTitle[0][0] == '\0'
 			|| ((u8)pBootId->gameTitle[0][0] == 0xff && (u8)pBootId->gameTitle[0][1] == 0xff)))
 	{
 		if (RomSize < 0x800000 + sizeof(RomBootID))
 			return false;
+#ifdef __vita__
+		if (stream != nullptr)
+			pBootId = &streamed[1];
+		else
+#endif
 		pBootId = (RomBootID *)(RomPtr + 0x800000);
 	}
 	memcpy(bootId, pBootId, sizeof(RomBootID));

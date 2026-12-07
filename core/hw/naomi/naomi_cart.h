@@ -46,6 +46,49 @@ struct RomBootID
 };
 
 struct Game;
+class ArchiveFile;
+
+#ifdef __vita__
+// A cartridge ROM too large for the Vita's memory: unpacked once into a cache file on the card,
+// then read in 64 KB pages kept in a fixed amount of memory.
+class RomStream
+{
+public:
+	RomStream(const Game *game, u32 romSize);
+	~RomStream();
+	bool cacheValid() const { return valid; }
+	void writeBlob(ArchiveFile *file, u32 romOffset, u32 len);
+	void finish();
+	// pointer to the ROM at offset; size is reduced so that it stays inside one page
+	u8 *ptr(u32 offset, u32& size);
+	void read(u32 offset, u32 size, void *dst);
+	u16 word(u32 wordIndex) {
+		const u32 byte = wordIndex * 2;
+		const u32 page = byte / PAGE;
+		if (page >= pageMap.size())
+			return 0xffff;
+		if (pageMap[page] == nullptr)
+			loadPage(page);
+		return *(u16 *)&pageMap[page][byte % PAGE];
+	}
+
+private:
+	static constexpr u32 PAGE = 0x10000;
+	static constexpr u32 SLOTS = 1024;	// 64 MB of pages
+	void loadPage(u32 page);
+
+	struct Blob { u32 romOffset, len, fileOffset; };
+	std::vector<Blob> blobs;
+	std::string path, key;
+	u32 romSize;
+	int fd = -1;
+	bool valid = false;
+	std::vector<u8 *> pageMap;
+	std::vector<u32> slotOwner;
+	u8 *slots = nullptr;
+	u32 nextSlot = 0;
+};
+#endif
 
 class Cartridge
 {
@@ -72,23 +115,32 @@ public:
 	virtual bool GetBootId(RomBootID *bootId) = 0;
 	u32 getSize() const { return RomSize; }
 #ifdef __vita__
-	virtual bool isStreamedCart() const { return false; }
+	bool isStreamedCart() const { return stream != nullptr; }
+	void streamBlob(ArchiveFile *file, u32 romOffset, u32 len) { stream->writeBlob(file, romOffset, len); }
+	void streamFinish() { stream->finish(); }
 #endif
 
 	const Game *game = nullptr;
 
 protected:
 #ifdef __vita__
-	Cartridge() : RomPtr(nullptr), RomSize(0) {}	// for a ROM read from a file on demand
+	// for a ROM read from a cache file on demand
+	Cartridge(const Game *game, u32 size) : RomPtr(nullptr), RomSize(size), stream(new RomStream(game, size)) {}
 #endif
 	u8* RomPtr;
 	u32 RomSize;
+#ifdef __vita__
+	RomStream *stream = nullptr;
+#endif
 };
 
 class NaomiCartridge : public Cartridge
 {
 public:
 	NaomiCartridge(u32 size) : Cartridge(size), RomPioOffset(0), RomPioAutoIncrement(false), DmaOffset(0), DmaCount(0xffff) {}
+#ifdef __vita__
+	NaomiCartridge(const Game *game, u32 size) : Cartridge(game, size), RomPioOffset(0), RomPioAutoIncrement(false), DmaOffset(0), DmaCount(0xffff) {}
+#endif
 
 	u32 ReadMem(u32 address, u32 size) override;
 	void WriteMem(u32 address, u32 data, u32 size) override;
@@ -122,6 +174,9 @@ class M2Cartridge : public NaomiCartridge
 {
 public:
 	M2Cartridge(u32 size) : NaomiCartridge(size) {}
+#ifdef __vita__
+	M2Cartridge(const Game *game, u32 size) : NaomiCartridge(game, size) {}
+#endif
 
 	bool Read(u32 offset, u32 size, void* dst) override;
 	bool Write(u32 offset, u32 size, u32 data) override;
