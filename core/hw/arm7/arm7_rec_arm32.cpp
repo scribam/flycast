@@ -533,7 +533,9 @@ void flush()
 	loadReg(r1, INTR_PEND);					// load Interrupt
 	ass.Cmp(r3, 0);
 	ass.B(le, &arm_exit);					// exit if counter <= 0
-	ass.Ubfx(r2, r0, 2, 21);				// assuming 8 MB address space max (23 bits)
+	// EntryPoints has ARAM_SIZE_MAX / 4 entries: the index must not go past it
+	static_assert((ARAM_SIZE_MAX & (ARAM_SIZE_MAX - 1)) == 0);
+	ass.Ubfx(r2, r0, 2, __builtin_ctz(ARAM_SIZE_MAX / 4));
 	ass.Cmp(r1, 0);
 	ass.B(ne, &arm_dofiq);					// if interrupt pending, handle it
 
