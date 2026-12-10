@@ -1,4 +1,5 @@
 #include <kubridge.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
 #include "hw/sh4/dyna/blockmanager.h"
@@ -57,7 +58,22 @@ void abortHandler(KuKernelAbortContext *abortContext)
 #endif
 	// The pages being remapped can stay unreachable for hundreds of milliseconds at start, and the fault
 	// can hit this handler's own callees: wait and retry instead of giving up at the first nested fault.
-	if (threadInFault < 50)
+	// The same fault coming back for three seconds is a real invalid access.
+	static __thread struct {
+		u32 pc;
+		u32 far;
+		u64 first;
+		u64 last;
+	} fault;
+	const u64 now = sceKernelGetProcessTimeWide();
+	if (fault.pc != abortContext->pc || fault.far != abortContext->FAR || now - fault.last > 100 * 1000)
+	{
+		fault.pc = abortContext->pc;
+		fault.far = abortContext->FAR;
+		fault.first = now;
+	}
+	fault.last = now;
+	if (threadInFault < 50 && now - fault.first < 3 * 1000 * 1000)
 	{
 		threadInFault++;
 		if (threadInFault == 1)
