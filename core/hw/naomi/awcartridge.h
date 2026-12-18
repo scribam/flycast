@@ -10,11 +10,20 @@
  */
 #pragma once
 #include "naomi_cart.h"
+#include <string>
+#include <vector>
+
+class ArchiveFile;
 
 class AWCartridge: public Cartridge
 {
 public:
 	AWCartridge(u32 size) : Cartridge(size) {}
+#ifdef __vita__
+	// ROM larger than the Vita can hold: unpacked once into a cache file on the card, then read
+	// in 64 KB pages kept in a fixed amount of memory.
+	AWCartridge(const Game *game, u32 size) : Cartridge(game, size) {}
+#endif
 
 	void Init(LoadProgress *progress = nullptr, std::vector<u8> *digest = nullptr) override;
 	u32 ReadMem(u32 address, u32 size) override;
@@ -31,6 +40,12 @@ public:
 private:
 	void device_reset();
 	u16 decrypt16(u32 address);
+#ifdef __vita__
+	u16 romWordStreamed(u32 wordIndex) { return stream->word(wordIndex); }
+	u16 romWord(u32 wordIndex) { return RomPtr != nullptr ? ((u16 *)RomPtr)[wordIndex] : romWordStreamed(wordIndex); }
+#else
+	u16 romWord(u32 wordIndex) { return ((u16 *)RomPtr)[wordIndex]; }
+#endif
 	void recalc_dma_offset(int mode);
 
 	u32 rombd_key;

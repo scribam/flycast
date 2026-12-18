@@ -21,6 +21,7 @@
 #include "ZipArchive.h"
 
 #include <array>
+#include "log/Log.h"
 
 ZipArchive::~ZipArchive()
 {
@@ -197,7 +198,13 @@ ArchiveFile* ZipArchive::OpenFileByCrc(u32 crc)
 
 u32 ZipArchiveFile::Read(void* buffer, u32 length)
 {
-	return zip_fread(zip_file, buffer, length);
+	zip_int64_t n = zip_fread(zip_file, buffer, length);
+	if (n < 0)
+	{
+		WARN_LOG(COMMON, "zip read error: %s", zip_file_strerror(zip_file));
+		return 0;
+	}
+	return (u32)n;
 }
 
 bool ZipArchive::Open(const void *data, size_t size)

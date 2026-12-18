@@ -177,7 +177,7 @@ u32 AWCartridge::ReadMem(u32 address, u32 size)
 			u32 roffset = epr_offset & 0x3ffffff;
 			if (roffset >= (mpr_offset / 2))
 				roffset += mpr_bank * 0x4000000;
-			u16 retval = (RomSize > (roffset * 2)) ? ((u16 *)RomPtr)[roffset] : 0; // not endian-safe?
+			u16 retval = (RomSize > (roffset * 2)) ? romWord(roffset) : 0; // not endian-safe?
 			DEBUG_LOG(NAOMI, "AWCART ReadMem %08x: %x", address, retval);
 			return retval;
 		}
@@ -333,7 +333,7 @@ static u16 decrypt(u16 cipherText, u32 address, const u8 key)
 }
 
 u16 AWCartridge::decrypt16(u32 address) {
-	return decrypt(((u16 *)RomPtr)[address % (RomSize / 2)], address, rombd_key);
+	return decrypt(romWord(address % (RomSize / 2)), address, rombd_key);
 }
 
 void AWCartridge::Init(LoadProgress *progress, std::vector<u8> *digest)
