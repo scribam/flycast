@@ -748,6 +748,10 @@ endif()
 
 if(VITA)
 	target_link_libraries(${PROJECT_NAME} PRIVATE vitaGL vitashark SceShaccCg_stub SceShaccCgExt taihen_stub mathneon ssl crypto)
+	# vita-elf-create appends the SCE module info (imports, exports) to the end of the text segment, and
+	# the data segment starts at the next 64 KiB boundary: when the code ends just before it, there is no
+	# room left ("segment 1 overlaps"). The VitaSDK linker script keeps __sce_headroom bytes free there.
+	target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--defsym,__sce_headroom=0x8000")
 endif()
 
 if(UNIX AND NOT APPLE AND NOT ANDROID)
