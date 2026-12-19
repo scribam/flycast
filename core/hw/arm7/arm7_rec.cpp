@@ -23,6 +23,8 @@
 
 #include "arm7_rec.h"
 #include "arm7.h"
+#include "cfg/option.h"
+#include <algorithm>
 #include "hw/aica/aica_if.h"
 #include "oslib/virtmem.h"
 #include "arm_mem.h"
@@ -735,11 +737,12 @@ void *getMemOp(bool Load, bool Byte)
 
 void run(u32 samples)
 {
+	const int arm7Cycles = ARM_CYCLES_PER_SAMPLE;
 	for (u32 i = 0; i < samples; i++)
 	{
 		if (Arm7Enabled)
 		{
-			arm_Reg[CYCL_CNT].I += ARM_CYCLES_PER_SAMPLE;
+			arm_Reg[CYCL_CNT].I += arm7Cycles;
 			arm_mainloop(arm_Reg, recompiler::EntryPoints);
 		}
 		timeStep();
