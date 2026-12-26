@@ -175,7 +175,7 @@ if [ "$(xcode-select -p 2>/dev/null || true)" != "$xcode_app/Contents/Developer"
     sudo xcodebuild -runFirstLaunch
 fi
 
-if [ ! -f core/deps/glslang/CMakeLists.txt ]; then
+if [ ! -f external/glslang/CMakeLists.txt ]; then
     echo 'Git submodules are missing.' >&2
     read -p $'Type \033[1;32my\033[0m to initialize git and fetch submodules recursively (ZIP checkout files will be reset to the upstream master snapshot): ' g
     if [ "$g" = "y" ]; then
