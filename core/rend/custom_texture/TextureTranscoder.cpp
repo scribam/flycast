@@ -19,7 +19,7 @@
 #include "TextureTranscoder.h"
 #include "types.h"
 
-#include <basis_universal/transcoder/basisu_transcoder.h>
+#include <basisu_transcoder.h>
 
 #include <algorithm>
 #include <cassert>
@@ -133,7 +133,7 @@ uint32_t outputCapacity(const PreparedMipLevel& level, NativeTextureFormat targe
 void TextureTranscoder::initializeOnce()
 {
 	static std::once_flag once;
-	std::call_once(once, []() { basist::basisu_transcoder_init(); });
+	std::call_once(once, []() { basist::basisu_transcoder_init(true); });
 }
 
 TextureTranscoder::TextureTranscoder() = default;
