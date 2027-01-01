@@ -464,8 +464,8 @@ bool VulkanContext::InitDevice()
 		// Required swapchain extension
 		tryAddDeviceExtension(vk::KHRSwapchainExtensionName);
 
-#ifdef VK_ENABLE_BETA_EXTENSIONS
-		tryAddDeviceExtension(vk::KHRPortabilitySubsetExtensionName);
+#ifdef __APPLE__
+		tryAddDeviceExtension("VK_KHR_portability_subset");
 #endif
 #ifdef VK_USE_PLATFORM_METAL_EXT
 		tryAddDeviceExtension(vk::EXTMetalObjectsExtensionName);
